@@ -301,7 +301,13 @@ func (i *GrpcAuthzInterceptor) authorizeWithToken(ctx context.Context, method st
 	// Store subject in context
 	result = ContextWithSubject(ctx, subject)
 	result = ContextWithAuthenticationMethod(result, authContext.AuthMethod)
-	result = withRoleMutationDecision(result, method, decision.TenantGrants)
+	result = withRoleMutationDecision(result, method, subject.Tenants, decision.TenantGrants)
+	if decision.PlatformGrant != nil {
+		if mutation, ok := RoleMutationDecisionFromContext(result); ok {
+			mutation.PlatformGrant = decision.PlatformGrant
+			result = ContextWithRoleMutationDecision(result, mutation)
+		}
+	}
 
 	logger.DebugContext(
 		result,
@@ -311,27 +317,30 @@ func (i *GrpcAuthzInterceptor) authorizeWithToken(ctx context.Context, method st
 	return
 }
 
-var roleMutationMethods = collections.NewSet(
-	publicv1.Roles_Create_FullMethodName,
-	publicv1.Roles_Update_FullMethodName,
-	publicv1.Roles_Delete_FullMethodName,
-	publicv1.RoleBindings_Create_FullMethodName,
-	publicv1.RoleBindings_Update_FullMethodName,
-	publicv1.RoleBindings_Delete_FullMethodName,
-	privatev1.Roles_Create_FullMethodName,
-	privatev1.Roles_Update_FullMethodName,
-	privatev1.Roles_Delete_FullMethodName,
-	privatev1.RoleBindings_Create_FullMethodName,
-	privatev1.RoleBindings_Update_FullMethodName,
-	privatev1.RoleBindings_Delete_FullMethodName,
-)
-
 func withRoleMutationDecision(ctx context.Context, method string,
-	tenantGrants map[string]*authz.Grants) context.Context {
-	if tenantGrants == nil || !roleMutationMethods.Contains(method) {
+	tenants collections.Set[string], tenantGrants map[string]*authz.Grants) context.Context {
+	if tenantGrants == nil {
 		return ctx
 	}
-	return ContextWithRoleMutationDecision(ctx, RoleMutationDecision{Grants: tenantGrants})
+	switch method {
+	case publicv1.Roles_Create_FullMethodName, publicv1.Roles_Update_FullMethodName,
+		publicv1.RoleBindings_Create_FullMethodName, publicv1.RoleBindings_Update_FullMethodName,
+		privatev1.Roles_Create_FullMethodName, privatev1.Roles_Update_FullMethodName,
+		privatev1.RoleBindings_Create_FullMethodName, privatev1.RoleBindings_Update_FullMethodName,
+		privatev1.Tenants_Create_FullMethodName, privatev1.Tenants_Update_FullMethodName:
+		grants := make(map[string]*authz.Grants)
+		for tenant, grant := range tenantGrants {
+			if tenants.Contains(tenant) {
+				grants[tenant] = grant
+			}
+		}
+		return ContextWithRoleMutationDecision(ctx, RoleMutationDecision{Grants: grants})
+	case publicv1.Roles_Delete_FullMethodName, publicv1.RoleBindings_Delete_FullMethodName,
+		privatev1.Roles_Delete_FullMethodName, privatev1.RoleBindings_Delete_FullMethodName:
+		return ContextWithRoleMutationDecision(ctx, RoleMutationDecision{})
+	default:
+		return ctx
+	}
 }
 
 // extractId tries to extract the identifier of the object from the incoming request message. For get and delete
@@ -410,6 +419,11 @@ func (i *GrpcAuthzInterceptor) buildContextExtensions(ctx context.Context, authC
 		// The OPA policy iterates over the user's tenants to check manager group membership.
 		if method == "/osac.public.v1.ProjectMemberships/Create" {
 			authContext.Project = i.extractProjectFromRequest(request)
+			if _, enabled := i.evaluator.(*RoleBindingEvaluator); enabled {
+				if message, ok := request.(proto.Message); ok {
+					authContext.Tenant = reflection.ResolveFieldPathOr(message, "object.metadata.tenant", "")
+				}
+			}
 		}
 	}
 }
@@ -461,6 +475,7 @@ func (i *GrpcAuthzInterceptor) buildSubjectFromDecision(decision *AuthzDecision)
 		User:                  decision.SubjectUser,
 		Tenant:                decision.SubjectTenant,
 		ManagedServiceAccount: decision.ManagedServiceAccount,
+		TenantGrants:          decision.TenantGrants,
 	}
 	// Check for the universal tenant marker "*".
 	for _, tenant := range decision.SubjectTenants {
