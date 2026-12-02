@@ -28,6 +28,7 @@ permissions, before installing the platform chart.
   - [Phase 1a: install prerequisite Operators](#phase-1a-install-prerequisite-operators)
   - [Phase 1b: install shared infrastructure](#phase-1b-install-shared-infrastructure)
   - [Phase 2: install the OSAC platform](#phase-2-install-the-osac-platform)
+  - [Evaluate RoleBinding authorization on a fresh install](#evaluate-rolebinding-authorization-on-a-fresh-install)
 - [Phase-1 Parameters](#phase-1-parameters)
 - [EVPN host networking (VMaaS)](#evpn-host-networking-vmaas)
 - [Separate VMaaS workload cluster](#separate-vmaas-workload-cluster)
@@ -612,6 +613,25 @@ resource. Helm 3 does not support `--force-conflicts`.
 `my-values.yaml` contains per-service configuration, its full parameter
 reference, and verification steps; see the
 [customer install guide](https://github.com/osac-project/osac/blob/main/docs/guides/installation/customer-install-guide.md).
+
+### Evaluate RoleBinding authorization on a fresh install
+
+RoleBinding authorization defaults to disabled. To evaluate it on a fresh
+installation, choose an existing user in the OSAC Keycloak realm and add these
+settings to the Phase 2 values file, `my-values.yaml`.
+
+```yaml
+service:
+  auth:
+    roleBindingAuthorizationEnabled: true
+    bootstrapProviderAdminUsername: "<keycloak-username>"
+```
+
+Replace `<keycloak-username>` with the user's Keycloak username. The OSAC chart
+requires this value when you enable the flag. Its post-install hook creates the
+OSAC User and the initial Cloud Provider Admin RoleBinding in the `system`
+tenant, then waits for the binding to synchronize. Keep the flag disabled on
+existing installations.
 
 ## Phase-1 Parameters
 
