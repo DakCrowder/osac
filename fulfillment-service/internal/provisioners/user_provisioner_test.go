@@ -124,6 +124,24 @@ var _ = Describe("UserProvisioner", func() {
 	})
 
 	Describe("Provision", func() {
+		It("looks up an existing RoleBinding user in the onboarding tenant", func() {
+			prov, err := NewUserProvisioner().
+				SetLogger(logger).
+				SetUsersServer(usersServerAdapter{mock: usersServer}).
+				SetRoleBindingAuthorizationEnabled(true).
+				Build()
+			Expect(err).ToNot(HaveOccurred())
+
+			usersServer.EXPECT().
+				List(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, request *privatev1.UsersListRequest) (*privatev1.UsersListResponse, error) {
+					Expect(request.GetFilter()).To(Equal(`this.spec.username=="alice" && this.metadata.tenant == "team-a"`))
+					return &privatev1.UsersListResponse{Size: 1}, nil
+				})
+
+			Expect(prov.Provision(ctx, "alice", "team-a", nil)).To(Succeed())
+		})
+
 		It("Creates a new user with all fields populated", func() {
 			claims := jwt.MapClaims{
 				"email": "alice@example.com",

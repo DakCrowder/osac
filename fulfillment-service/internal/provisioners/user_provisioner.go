@@ -30,16 +30,18 @@ import (
 
 // UserProvisionerBuilder builds a UserProvisioner.
 type UserProvisionerBuilder struct {
-	logger      *slog.Logger
-	usersServer privatev1.UsersServer
+	logger              *slog.Logger
+	usersServer         privatev1.UsersServer
+	roleBindingsEnabled bool
 }
 
 // UserProvisioner implements auth.UserProvisioner using the PrivateUsersServer.
 // The server handles event generation, so user creation automatically triggers events
 // for the user controller to reconcile and populate keycloak_user_id in status.
 type UserProvisioner struct {
-	logger      *slog.Logger
-	usersServer privatev1.UsersServer
+	logger              *slog.Logger
+	usersServer         privatev1.UsersServer
+	roleBindingsEnabled bool
 }
 
 // NewUserProvisioner creates a new builder.
@@ -59,6 +61,12 @@ func (b *UserProvisionerBuilder) SetUsersServer(value privatev1.UsersServer) *Us
 	return b
 }
 
+// SetRoleBindingAuthorizationEnabled scopes user lookup to the onboarding tenant.
+func (b *UserProvisionerBuilder) SetRoleBindingAuthorizationEnabled(value bool) *UserProvisionerBuilder {
+	b.roleBindingsEnabled = value
+	return b
+}
+
 // Build creates the provisioner.
 func (b *UserProvisionerBuilder) Build() (result *UserProvisioner, err error) {
 	if b.logger == nil {
@@ -68,8 +76,9 @@ func (b *UserProvisionerBuilder) Build() (result *UserProvisioner, err error) {
 		return nil, fmt.Errorf("users server is mandatory")
 	}
 	result = &UserProvisioner{
-		logger:      b.logger,
-		usersServer: b.usersServer,
+		logger:              b.logger,
+		usersServer:         b.usersServer,
+		roleBindingsEnabled: b.roleBindingsEnabled,
 	}
 	return result, nil
 }
@@ -81,6 +90,9 @@ func (b *UserProvisionerBuilder) Build() (result *UserProvisioner, err error) {
 func (p *UserProvisioner) Provision(ctx context.Context, username, tenant string, claims jwt.MapClaims) error {
 	// Check if user exists
 	filter := fmt.Sprintf("this.spec.username==%q", username)
+	if p.roleBindingsEnabled {
+		filter += fmt.Sprintf(" && this.metadata.tenant == %q", tenant)
+	}
 	limit := int32(1)
 	listResponse, err := p.usersServer.List(ctx, &privatev1.UsersListRequest{
 		Filter: &filter,

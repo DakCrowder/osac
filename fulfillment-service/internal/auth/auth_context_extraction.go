@@ -37,6 +37,7 @@ func ExtractAuthContext(token *jwt.Token) (*AuthContext, error) {
 	_, kube := claims["kubernetes.io"]
 
 	authContext := &AuthContext{}
+	authContext.Issuer, _ = claims["iss"].(string)
 	authContext.extractManagedServiceAccountClaims(claims)
 
 	if kube {
