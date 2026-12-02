@@ -40,6 +40,10 @@ func (e *RoleBindingEvaluator) usesLegacyAuthorization(identity *AuthContext) bo
 	if identity.AuthMethod == "serviceaccount" {
 		return identity.Issuer != e.keycloakIssuer
 	}
+	// Rego checks the reader's issuer, which can differ from the human RoleBinding issuer.
+	if identity.AuthMethod == "jwt" && identity.AuthorizedParty == aapSecretReaderClientID {
+		return true
+	}
 	if identity.Issuer != e.keycloakIssuer {
 		return false
 	}

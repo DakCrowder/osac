@@ -133,3 +133,88 @@ func TestRoleBindingEvaluator(t *testing.T) {
 		check(publicv1.ComputeInstances_Create_FullMethodName, true, "beta")
 	})
 }
+
+func TestRoleBindingEvaluatorAAPSecretReader(t *testing.T) {
+	const primaryIssuer = "https://keycloak.test"
+	const secondaryIssuer = "https://aap-keycloak.test"
+	const getSecret = privatev1.Secrets_Get_FullMethodName
+
+	ctx := database.TxIntoContext(context.Background(), database.NewMockTx(gomock.NewController(t)))
+	permissionCatalog, err := catalog.Build(protoregistry.GlobalFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver, err := authz.NewResolver(&evaluatorGrantStore{}, permissionCatalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, config := range []struct {
+		name         string
+		readerIssuer string
+		wrongIssuer  string
+	}{
+		{"primary issuer", primaryIssuer, secondaryIssuer},
+		{"secondary issuer", secondaryIssuer, primaryIssuer},
+	} {
+		t.Run(config.name, func(t *testing.T) {
+			legacy, err := NewEvaluator().SetAAPSecretReaderIssuer(config.readerIssuer).Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			evaluator := NewRoleBindingEvaluator(legacy, resolver, primaryIssuer)
+			reader := AuthContext{
+				AuthMethod:      "jwt",
+				Issuer:          config.readerIssuer,
+				AuthorizedParty: aapSecretReaderClientID,
+				ClientID:        aapSecretReaderClientID,
+				Audiences:       []string{Audience},
+				Username:        "service-account-" + aapSecretReaderClientID,
+				Groups:          []any{"admins"},
+			}
+			t.Run("grants private Get across tenants", func(t *testing.T) {
+				decision, err := evaluator.Evaluate(ctx, &reader, getSecret)
+				if err != nil || !decision.Allowed || decision.SubjectUser != reader.Username ||
+					decision.SubjectTenant != SystemTenant || !slices.Equal(decision.SubjectTenants, []string{"*"}) ||
+					decision.TenantGrants != nil {
+					t.Fatalf("Evaluate(%s) = %+v, %v, want the legacy reader grant across tenants", getSecret, decision, err)
+				}
+			})
+			for _, method := range []string{
+				publicv1.Secrets_Get_FullMethodName,
+				privatev1.Secrets_List_FullMethodName,
+				privatev1.Secrets_Create_FullMethodName,
+				privatev1.Secrets_Update_FullMethodName,
+				privatev1.Secrets_Delete_FullMethodName,
+				privatev1.ComputeInstances_Get_FullMethodName,
+				publicv1.SelfSubjectAccessReviews_Create_FullMethodName,
+			} {
+				t.Run("denies "+method, func(t *testing.T) {
+					decision, err := evaluator.Evaluate(ctx, &reader, method)
+					if err != nil || decision.Allowed {
+						t.Fatalf("Evaluate(%s) = %+v, %v, want denial", method, decision, err)
+					}
+				})
+			}
+			for _, test := range []struct {
+				name   string
+				mutate func(*AuthContext)
+			}{
+				{"wrong issuer", func(i *AuthContext) { i.Issuer = config.wrongIssuer }},
+				{"wrong audience", func(i *AuthContext) { i.Audiences = []string{"other-api"} }},
+				{"wrong client ID", func(i *AuthContext) { i.ClientID = "another-client" }},
+				{"wrong username", func(i *AuthContext) { i.Username = "another-user" }},
+				{"managed account marker", func(i *AuthContext) { i.ManagedServiceAccountCandidate = true }},
+			} {
+				t.Run("denies private Get with "+test.name, func(t *testing.T) {
+					identity := reader
+					test.mutate(&identity)
+					decision, err := evaluator.Evaluate(ctx, &identity, getSecret)
+					if err != nil || decision.Allowed {
+						t.Fatalf("Evaluate(%s) = %+v, %v, want denial", getSecret, decision, err)
+					}
+				})
+			}
+		})
+	}
+}
