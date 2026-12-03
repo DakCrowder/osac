@@ -41,7 +41,9 @@ var _ = Describe("Role binding authorization", func() {
 		users := privatev1.NewUsersClient(adminConn)
 		bindings := privatev1.NewRoleBindingsClient(adminConn)
 		username := "named-auth-" + uuid.New()[24:32]
-		code, _, err := tool.KeycloakAdminRequest(ctx, http.MethodPost, "/users", map[string]any{"username": username})
+		code, _, err := tool.KeycloakAdminRequest(ctx, http.MethodPost, "/users", map[string]any{
+			"username": username, "firstName": "RoleBinding", "lastName": "Fixture",
+		})
 		Expect(err).ToNot(HaveOccurred())
 		Expect(code).To(Equal(http.StatusCreated))
 		keycloakID, err := tool.keycloakEnsureUserReady(ctx, username)
@@ -69,7 +71,9 @@ var _ = Describe("Role binding authorization", func() {
 			}()
 		}
 		for range 2 {
-			Eventually(ctx, firstRequests).Should(Receive(Succeed()), "each first request must see the user's onboarding binding")
+			var firstErr error
+			Eventually(ctx, firstRequests, time.Minute).Should(Receive(&firstErr))
+			Expect(firstErr).To(Succeed(), "each first request must see the user's onboarding binding")
 		}
 		_, err = publicv1.NewUsersClient(connection).List(ctx, &publicv1.UsersListRequest{})
 		Expect(grpcstatus.Code(err)).To(Equal(grpccodes.PermissionDenied))
@@ -122,7 +126,9 @@ var _ = Describe("Role binding authorization", func() {
 		users := privatev1.NewUsersClient(adminConn)
 		bindings := privatev1.NewRoleBindingsClient(adminConn)
 
-		code, _, err := tool.KeycloakAdminRequest(ctx, http.MethodPost, "/users", map[string]any{"username": username})
+		code, _, err := tool.KeycloakAdminRequest(ctx, http.MethodPost, "/users", map[string]any{
+			"username": username, "firstName": "RoleBinding", "lastName": "Fixture",
+		})
 		Expect(err).ToNot(HaveOccurred())
 		Expect(code).To(Equal(http.StatusCreated))
 		keycloakID, err := tool.keycloakEnsureUserReady(ctx, username)
