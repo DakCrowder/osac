@@ -146,7 +146,7 @@ var _ = Describe("RoleBinding grant resolution with PostgreSQL", func() {
 
 	It("creates a canonical default RoleBinding for an API user and revokes it independently of the User", func() {
 		users, err := NewPrivateUsersServer().SetLogger(logger).SetAttributionLogic(attribution).
-			SetTenancyLogic(tenancy).SetRoleBindingAuthorizationEnabled(true).Build()
+			SetTenancyLogic(tenancy).Build()
 		Expect(err).ToNot(HaveOccurred())
 		response, err := users.Create(ctx, privatev1.UsersCreateRequest_builder{
 			Object: privatev1.User_builder{
@@ -158,8 +158,7 @@ var _ = Describe("RoleBinding grant resolution with PostgreSQL", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(response.GetObject().GetId()).ToNot(BeEmpty())
 
-		provisioner, err := provisioners.NewUserProvisioner().SetLogger(logger).SetUsersServer(users).
-			SetRoleBindingAuthorizationEnabled(true).Build()
+		provisioner, err := provisioners.NewUserProvisioner().SetLogger(logger).SetUsersServer(users).Build()
 		Expect(err).ToNot(HaveOccurred())
 		Expect(provisioner.Provision(ctx, "onboarded", testTenant, jwt.MapClaims{})).To(Succeed())
 		bindings := defaultBindings("onboarded")
@@ -174,7 +173,7 @@ var _ = Describe("RoleBinding grant resolution with PostgreSQL", func() {
 
 	It("rolls back the User when its configured default Role cannot be bound", func() {
 		users, err := NewPrivateUsersServer().SetLogger(logger).SetAttributionLogic(attribution).
-			SetTenancyLogic(tenancy).SetRoleBindingAuthorizationEnabled(true).Build()
+			SetTenancyLogic(tenancy).Build()
 		Expect(err).ToNot(HaveOccurred())
 		tx, err := database.TxFromContext(ctx)
 		Expect(err).ToNot(HaveOccurred())
@@ -327,10 +326,9 @@ var _ = Describe("RoleBinding grant resolution with PostgreSQL", func() {
 		BeforeEach(func() {
 			var err error
 			users, err = NewPrivateUsersServer().SetLogger(logger).SetAttributionLogic(attribution).
-				SetTenancyLogic(tenancy).SetRoleBindingAuthorizationEnabled(true).Build()
+				SetTenancyLogic(tenancy).Build()
 			Expect(err).ToNot(HaveOccurred())
-			provisioner, err = provisioners.NewUserProvisioner().SetLogger(logger).SetUsersServer(users).
-				SetRoleBindingAuthorizationEnabled(true).Build()
+			provisioner, err = provisioners.NewUserProvisioner().SetLogger(logger).SetUsersServer(users).Build()
 			Expect(err).ToNot(HaveOccurred())
 		})
 

@@ -28,12 +28,11 @@ import (
 )
 
 type PrivateUsersServerBuilder struct {
-	logger              *slog.Logger
-	attributionLogic    auth.AttributionLogic
-	tenancyLogic        auth.TenancyLogic
-	metricsRegisterer   prometheus.Registerer
-	filterDesc          protoreflect.MessageDescriptor
-	roleBindingsEnabled bool
+	logger            *slog.Logger
+	attributionLogic  auth.AttributionLogic
+	tenancyLogic      auth.TenancyLogic
+	metricsRegisterer prometheus.Registerer
+	filterDesc        protoreflect.MessageDescriptor
 }
 
 var _ privatev1.UsersServer = (*PrivateUsersServer)(nil)
@@ -78,11 +77,6 @@ func (b *PrivateUsersServerBuilder) SetFilterDesc(value protoreflect.MessageDesc
 	return b
 }
 
-func (b *PrivateUsersServerBuilder) SetRoleBindingAuthorizationEnabled(value bool) *PrivateUsersServerBuilder {
-	b.roleBindingsEnabled = value
-	return b
-}
-
 func (b *PrivateUsersServerBuilder) Build() (result *PrivateUsersServer, err error) {
 	// Check parameters:
 	if b.logger == nil {
@@ -103,15 +97,12 @@ func (b *PrivateUsersServerBuilder) Build() (result *PrivateUsersServer, err err
 		SetMetricsRegisterer(b.metricsRegisterer).
 		SetFilterDesc(b.filterDesc).
 		AddAllowedTenants(auth.SharedTenant, auth.SystemTenant)
-	var defaultBindings *dao.GenericDAO[*privatev1.RoleBinding]
-	if b.roleBindingsEnabled {
-		defaultBindings, err = dao.NewGenericDAO[*privatev1.RoleBinding]().
-			SetLogger(b.logger).
-			SetTenancyLogic(b.tenancyLogic).
-			Build()
-		if err != nil {
-			return
-		}
+	defaultBindings, err := dao.NewGenericDAO[*privatev1.RoleBinding]().
+		SetLogger(b.logger).
+		SetTenancyLogic(b.tenancyLogic).
+		Build()
+	if err != nil {
+		return
 	}
 	generic, err := genericBuilder.Build()
 	if err != nil {
@@ -152,15 +143,11 @@ func (s *PrivateUsersServer) Create(ctx context.Context,
 	if err = validateDefaultProjectForCreate(request.GetObject().GetMetadata()); err != nil {
 		return
 	}
-	if s.defaultBindings != nil {
-		err = s.generic.CreateWithCandidatePreparation(ctx, request, &response, prepareUserAuthorization)
-		if err != nil || isDryRun(ctx) {
-			return
-		}
-		err = assignUserDefaultRole(ctx, s.defaultBindings, response.GetObject())
+	err = s.generic.CreateWithCandidatePreparation(ctx, request, &response, prepareUserAuthorization)
+	if err != nil || isDryRun(ctx) {
 		return
 	}
-	err = s.generic.Create(ctx, request, &response)
+	err = assignUserDefaultRole(ctx, s.defaultBindings, response.GetObject())
 	return
 }
 
@@ -168,11 +155,7 @@ func (s *PrivateUsersServer) Update(ctx context.Context,
 	request *privatev1.UsersUpdateRequest) (response *privatev1.UsersUpdateResponse, err error) {
 	// Note that credentials are not pruned here because controllers need them to sync users with the identity
 	// provider. The public server prunes credentials independently before returning them to clients.
-	if s.defaultBindings != nil {
-		err = s.generic.UpdateWithCandidatePreparation(ctx, request, &response, prepareUserAuthorization)
-	} else {
-		err = s.generic.Update(ctx, request, &response)
-	}
+	err = s.generic.UpdateWithCandidatePreparation(ctx, request, &response, prepareUserAuthorization)
 	return
 }
 

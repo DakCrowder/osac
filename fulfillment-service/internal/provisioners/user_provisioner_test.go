@@ -15,10 +15,12 @@ package provisioners
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"testing"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/jackc/pgx/v5"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"go.uber.org/mock/gomock"
@@ -41,6 +43,7 @@ var (
 	ctrl        *gomock.Controller
 	logger      *slog.Logger
 	usersServer *MockUsersServer
+	mockTx      *database.MockTx
 	prov        *UserProvisioner
 )
 
@@ -54,15 +57,34 @@ type usersServerAdapter struct {
 	mock *MockUsersServer
 }
 
-func (a usersServerAdapter) List(ctx context.Context,
-	req *privatev1.UsersListRequest) (*privatev1.UsersListResponse, error) {
-	return a.mock.List(ctx, req)
-}
-
 func (a usersServerAdapter) Create(ctx context.Context,
 	req *privatev1.UsersCreateRequest) (*privatev1.UsersCreateResponse, error) {
 	return a.mock.Create(ctx, req)
 }
+
+// existenceRow is a pgx.Row that scans a single boolean column, for mocking the
+// tenant-scoped user existence query.
+type existenceRow struct {
+	exists bool
+	err    error
+}
+
+func (r existenceRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	if len(dest) != 1 {
+		return fmt.Errorf("expected one scan destination, got %d", len(dest))
+	}
+	target, ok := dest[0].(*bool)
+	if !ok {
+		return fmt.Errorf("unsupported scan destination %T", dest[0])
+	}
+	*target = r.exists
+	return nil
+}
+
+var _ pgx.Row = existenceRow{}
 
 var _ = BeforeSuite(func() {
 	var err error
@@ -83,7 +105,7 @@ var _ = BeforeEach(func() {
 	var err error
 
 	// Create a context with a mock transaction:
-	mockTx := database.NewMockTx(ctrl)
+	mockTx = database.NewMockTx(ctrl)
 	mockTx.EXPECT().Savepoint(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(ctx context.Context, fn func(context.Context) error) error {
 			return fn(ctx)
@@ -129,10 +151,9 @@ var _ = Describe("UserProvisioner", func() {
 				"email": "alice@example.com",
 			}
 
-			// Mock List to return no existing users
-			usersServer.EXPECT().
-				List(gomock.Any(), gomock.Any()).
-				Return(&privatev1.UsersListResponse{Size: 0}, nil)
+			// Mock the existence check to report no existing users
+			mockTx.EXPECT().QueryRow(gomock.Any(), gomock.Any(), auth.SystemTenant, "alice").
+				Return(existenceRow{})
 
 			// Mock Create to succeed
 			var capturedRequest *privatev1.UsersCreateRequest
@@ -159,10 +180,9 @@ var _ = Describe("UserProvisioner", func() {
 		It("Creates a user with minimal claims", func() {
 			claims := jwt.MapClaims{}
 
-			// Mock List to return no existing users
-			usersServer.EXPECT().
-				List(gomock.Any(), gomock.Any()).
-				Return(&privatev1.UsersListResponse{Size: 0}, nil)
+			// Mock the existence check to report no existing users
+			mockTx.EXPECT().QueryRow(gomock.Any(), gomock.Any(), auth.SystemTenant, "bob").
+				Return(existenceRow{})
 
 			// Mock Create to succeed
 			var capturedRequest *privatev1.UsersCreateRequest
@@ -191,17 +211,9 @@ var _ = Describe("UserProvisioner", func() {
 				"email": "eve@example.com",
 			}
 
-			// Mock List to return an existing user
-			existingUser := privatev1.User_builder{
-				Metadata: privatev1.Metadata_builder{Name: "eve"}.Build(),
-				Spec:     privatev1.UserSpec_builder{Username: "eve"}.Build(),
-			}.Build()
-			usersServer.EXPECT().
-				List(gomock.Any(), gomock.Any()).
-				Return(&privatev1.UsersListResponse{
-					Size:  1,
-					Items: []*privatev1.User{existingUser},
-				}, nil)
+			// Mock the existence check to report an existing user
+			mockTx.EXPECT().QueryRow(gomock.Any(), gomock.Any(), auth.SystemTenant, "eve").
+				Return(existenceRow{exists: true})
 
 			// Create should not be called since user already exists
 			err := prov.Provision(ctx, "eve", auth.SystemTenant, claims)
@@ -213,10 +225,9 @@ var _ = Describe("UserProvisioner", func() {
 				"email": 12345, // Number instead of string
 			}
 
-			// Mock List to return no existing users
-			usersServer.EXPECT().
-				List(gomock.Any(), gomock.Any()).
-				Return(&privatev1.UsersListResponse{Size: 0}, nil)
+			// Mock the existence check to report no existing users
+			mockTx.EXPECT().QueryRow(gomock.Any(), gomock.Any(), auth.SystemTenant, "harry").
+				Return(existenceRow{})
 
 			// Mock Create to succeed
 			var capturedRequest *privatev1.UsersCreateRequest
@@ -241,17 +252,21 @@ var _ = Describe("UserProvisioner", func() {
 				"email": "concurrent@example.com",
 			}
 
-			// Mock List to return no users (race window)
-			usersServer.EXPECT().
-				List(gomock.Any(), gomock.Any()).
-				Return(&privatev1.UsersListResponse{Size: 0}, nil)
+			// Mock the existence check to report no users (race window), then the
+			// post-conflict re-check to find the concurrent winner's committed user
+			checks := 0
+			mockTx.EXPECT().QueryRow(gomock.Any(), gomock.Any(), auth.SystemTenant, "concurrent").
+				DoAndReturn(func(context.Context, string, ...any) pgx.Row {
+					checks++
+					return existenceRow{exists: checks > 1}
+				}).Times(2)
 
 			// Mock Create to return AlreadyExists (another request won the race)
 			usersServer.EXPECT().
 				Create(gomock.Any(), gomock.Any()).
 				Return(nil, status.Error(codes.AlreadyExists, "user already exists"))
 
-			// Should not return error (treat race condition as success)
+			// Should not return error (the concurrent winner holds the same user)
 			err := prov.Provision(ctx, "concurrent", auth.SystemTenant, claims)
 			Expect(err).ToNot(HaveOccurred())
 		})
@@ -261,10 +276,9 @@ var _ = Describe("UserProvisioner", func() {
 				"email": "service@example.com",
 			}
 
-			// Mock List to return no existing users
-			usersServer.EXPECT().
-				List(gomock.Any(), gomock.Any()).
-				Return(&privatev1.UsersListResponse{Size: 0}, nil)
+			// Mock the existence check to report no existing users
+			mockTx.EXPECT().QueryRow(gomock.Any(), gomock.Any(), auth.SystemTenant, "service_account").
+				Return(existenceRow{})
 
 			// Mock Create to succeed
 			var capturedRequest *privatev1.UsersCreateRequest
@@ -289,9 +303,8 @@ var _ = Describe("UserProvisioner", func() {
 		It("Converts uppercase to lowercase in metadata.name", func() {
 			claims := jwt.MapClaims{}
 
-			usersServer.EXPECT().
-				List(gomock.Any(), gomock.Any()).
-				Return(&privatev1.UsersListResponse{Size: 0}, nil)
+			mockTx.EXPECT().QueryRow(gomock.Any(), gomock.Any(), auth.SystemTenant, "John.Doe").
+				Return(existenceRow{})
 
 			var capturedRequest *privatev1.UsersCreateRequest
 			usersServer.EXPECT().
@@ -312,9 +325,8 @@ var _ = Describe("UserProvisioner", func() {
 		It("Removes leading and trailing hyphens from metadata.name", func() {
 			claims := jwt.MapClaims{}
 
-			usersServer.EXPECT().
-				List(gomock.Any(), gomock.Any()).
-				Return(&privatev1.UsersListResponse{Size: 0}, nil)
+			mockTx.EXPECT().QueryRow(gomock.Any(), gomock.Any(), auth.SystemTenant, "_user@domain_").
+				Return(existenceRow{})
 
 			var capturedRequest *privatev1.UsersCreateRequest
 			usersServer.EXPECT().
@@ -330,6 +342,32 @@ var _ = Describe("UserProvisioner", func() {
 			user := capturedRequest.GetObject()
 			Expect(user.GetMetadata().GetName()).To(Equal("user-domain"))
 			Expect(user.GetSpec().GetUsername()).To(Equal("_user@domain_"))
+		})
+
+		It("Pre-links the verified identity from the sub claim", func() {
+			claims := jwt.MapClaims{
+				"sub": "identity-123",
+			}
+
+			// Mock the existence check to report no existing users
+			mockTx.EXPECT().QueryRow(gomock.Any(), gomock.Any(), auth.SystemTenant, "carol").
+				Return(existenceRow{})
+
+			// Mock Create to succeed
+			var capturedRequest *privatev1.UsersCreateRequest
+			usersServer.EXPECT().
+				Create(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, req *privatev1.UsersCreateRequest) (*privatev1.UsersCreateResponse, error) {
+					capturedRequest = req
+					return &privatev1.UsersCreateResponse{Object: req.GetObject()}, nil
+				})
+
+			err := prov.Provision(ctx, "carol", auth.SystemTenant, claims)
+			Expect(err).ToNot(HaveOccurred())
+
+			// Verify the created user is pre-linked to the verified identity:
+			Expect(capturedRequest).ToNot(BeNil())
+			Expect(capturedRequest.GetObject().GetStatus().GetKeycloakUserId()).To(Equal("identity-123"))
 		})
 
 	})

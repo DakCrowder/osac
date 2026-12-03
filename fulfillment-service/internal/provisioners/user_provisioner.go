@@ -30,18 +30,16 @@ import (
 
 // UserProvisionerBuilder builds a UserProvisioner.
 type UserProvisionerBuilder struct {
-	logger              *slog.Logger
-	usersServer         privatev1.UsersServer
-	roleBindingsEnabled bool
+	logger      *slog.Logger
+	usersServer privatev1.UsersServer
 }
 
 // UserProvisioner implements auth.UserProvisioner using the PrivateUsersServer.
 // The server handles event generation, so user creation automatically triggers events
 // for the user controller to reconcile and populate keycloak_user_id in status.
 type UserProvisioner struct {
-	logger              *slog.Logger
-	usersServer         privatev1.UsersServer
-	roleBindingsEnabled bool
+	logger      *slog.Logger
+	usersServer privatev1.UsersServer
 }
 
 // NewUserProvisioner creates a new builder.
@@ -61,12 +59,6 @@ func (b *UserProvisionerBuilder) SetUsersServer(value privatev1.UsersServer) *Us
 	return b
 }
 
-// SetRoleBindingAuthorizationEnabled scopes user lookup to the onboarding tenant.
-func (b *UserProvisionerBuilder) SetRoleBindingAuthorizationEnabled(value bool) *UserProvisionerBuilder {
-	b.roleBindingsEnabled = value
-	return b
-}
-
 // Build creates the provisioner.
 func (b *UserProvisionerBuilder) Build() (result *UserProvisioner, err error) {
 	if b.logger == nil {
@@ -76,9 +68,8 @@ func (b *UserProvisionerBuilder) Build() (result *UserProvisioner, err error) {
 		return nil, fmt.Errorf("users server is mandatory")
 	}
 	result = &UserProvisioner{
-		logger:              b.logger,
-		usersServer:         b.usersServer,
-		roleBindingsEnabled: b.roleBindingsEnabled,
+		logger:      b.logger,
+		usersServer: b.usersServer,
 	}
 	return result, nil
 }
@@ -125,10 +116,10 @@ func (p *UserProvisioner) Provision(ctx context.Context, username, tenant string
 		}.Build(),
 	}.Build()
 
-	if p.roleBindingsEnabled {
-		if identityID, _ := claims["sub"].(string); identityID != "" {
-			user.SetStatus(privatev1.UserStatus_builder{KeycloakUserId: identityID}.Build())
-		}
+	// Pre-link the verified identity from the token so first login cannot leave a User
+	// without its default grant.
+	if identityID, _ := claims["sub"].(string); identityID != "" {
+		user.SetStatus(privatev1.UserStatus_builder{KeycloakUserId: identityID}.Build())
 	}
 
 	tx, err := database.TxFromContext(ctx)
@@ -143,9 +134,6 @@ func (p *UserProvisioner) Provision(ctx context.Context, username, tenant string
 	})
 	if err != nil {
 		if status.Code(err) == codes.AlreadyExists {
-			if !p.roleBindingsEnabled {
-				return nil
-			}
 			// A concurrent create can win, or an unrelated user can hold the sanitized name.
 			live, checkErr := p.userExists(ctx, username, tenant)
 			if checkErr != nil {
@@ -162,24 +150,19 @@ func (p *UserProvisioner) Provision(ctx context.Context, username, tenant string
 }
 
 func (p *UserProvisioner) userExists(ctx context.Context, username, tenant string) (bool, error) {
-	if p.roleBindingsEnabled {
-		tx, err := database.TxFromContext(ctx)
-		if err != nil {
-			return false, err
-		}
-		var exists bool
-		err = tx.QueryRow(ctx, `
-            select exists (
-                select 1 from users
-                where tenant = $1 and data -> 'spec' ->> 'username' = $2
-                  and deletion_timestamp = 'epoch'
-            )
-        `, tenant, username).Scan(&exists)
-		return exists, err
+	tx, err := database.TxFromContext(ctx)
+	if err != nil {
+		return false, err
 	}
-	filter := fmt.Sprintf("this.spec.username==%q", username)
-	result, err := p.usersServer.List(ctx, &privatev1.UsersListRequest{Filter: &filter, Limit: new(int32(1))})
-	return result.GetSize() > 0, err
+	var exists bool
+	err = tx.QueryRow(ctx, `
+        select exists (
+            select 1 from users
+            where tenant = $1 and data -> 'spec' ->> 'username' = $2
+              and deletion_timestamp = 'epoch'
+        )
+    `, tenant, username).Scan(&exists)
+	return exists, err
 }
 
 // sanitizeForDNS1123 converts a username to a DNS-1123 compliant name.
