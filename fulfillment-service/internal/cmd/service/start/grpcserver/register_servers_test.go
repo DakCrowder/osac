@@ -33,6 +33,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	. "github.com/onsi/ginkgo/v2/dsl/core"
 	. "github.com/onsi/gomega"
 	"github.com/prometheus/client_golang/prometheus"
@@ -50,6 +51,8 @@ import (
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/osac-project/osac/fulfillment-service/internal/auth"
+	"github.com/osac-project/osac/fulfillment-service/internal/authz"
+	"github.com/osac-project/osac/fulfillment-service/internal/authz/catalog"
 	"github.com/osac-project/osac/fulfillment-service/internal/billing"
 	"github.com/osac-project/osac/fulfillment-service/internal/database"
 	"github.com/osac-project/osac/fulfillment-service/internal/database/dao"
@@ -332,13 +335,15 @@ var _ = Describe("Registered billing scaffolds", func() {
 })
 
 var _ = Describe("Production request transaction boundary", func() {
+	const issuer = "https://keycloak.example.com/realms/osac"
 	const tenantID = "request-tenant"
 	const foreignTenant = "foreign-tenant"
 	var (
 		manager     database.TxManager
+		pool        *pgxpool.Pool
 		observer    *pgx.Conn
 		realTenancy auth.TenancyLogic
-		newClient   func(*billing.Provider) *grpc.ClientConn
+		newClient   func(*billing.Provider, ...bool) *grpc.ClientConn
 		caller      func(string, bool) context.Context
 	)
 
@@ -346,7 +351,7 @@ var _ = Describe("Production request transaction boundary", func() {
 		db, err := dbContainer.NewInstance().Build()
 		Expect(err).ToNot(HaveOccurred())
 		DeferCleanup(db.Close)
-		pool, err := db.Pool(ctx)
+		pool, err = db.Pool(ctx)
 		Expect(err).ToNot(HaveOccurred())
 		DeferCleanup(pool.Close)
 		// This connection never belongs to the server pool or its request transaction.
@@ -377,7 +382,7 @@ var _ = Describe("Production request transaction boundary", func() {
 				return token, nil
 			}).AnyTimes()
 		caller = func(username string, admin bool) context.Context {
-			claims := jwt.MapClaims{"username": username, "organization": []any{tenantID},
+			claims := jwt.MapClaims{"iss": issuer, "sub": username + "-id", "username": username, "organization": []any{tenantID},
 				"realm_access": map[string]any{"roles": []any{"tenant-admin"}}}
 			if admin {
 				claims["groups"] = []any{"admins"}
@@ -386,23 +391,35 @@ var _ = Describe("Production request transaction boundary", func() {
 			tokens[token.Raw] = token
 			return metadata.NewOutgoingContext(ctx, metadata.Pairs(auth.Authorization, "Bearer "+token.Raw))
 		}
-		newClient = func(provider *billing.Provider) *grpc.ClientConn {
+		newClient = func(provider *billing.Provider, roleBindings ...bool) *grpc.ClientConn {
+			enabled := len(roleBindings) != 0 && roleBindings[0]
 			registry := prometheus.NewRegistry()
 			privateAttribution, err := auth.NewSystemAttributionLogic().SetLogger(logger).Build()
 			Expect(err).ToNot(HaveOccurred())
 			users, err := servers.NewPrivateUsersServer().SetLogger(logger).
-				SetAttributionLogic(privateAttribution).SetTenancyLogic(realTenancy).SetMetricsRegisterer(registry).Build()
+				SetAttributionLogic(privateAttribution).SetTenancyLogic(realTenancy).SetMetricsRegisterer(registry).SetRoleBindingAuthorizationEnabled(enabled).Build()
 			Expect(err).ToNot(HaveOccurred())
 			usersDAO, err := dao.NewGenericDAO[*privatev1.User]().SetLogger(logger).SetTenancyLogic(realTenancy).Build()
 			Expect(err).ToNot(HaveOccurred())
 			publicAttribution, err := auth.NewDefaultAttributionLogic().SetLogger(logger).
 				SetUserIDResolver(&userIDResolver{usersDAO: usersDAO}).Build()
 			Expect(err).ToNot(HaveOccurred())
-			provisioner, err := provisioners.NewUserProvisioner().SetLogger(logger).SetUsersServer(users).Build()
+			provisioner, err := provisioners.NewUserProvisioner().SetLogger(logger).SetUsersServer(users).SetRoleBindingAuthorizationEnabled(enabled).Build()
 			Expect(err).ToNot(HaveOccurred())
-			jit, err := auth.NewGrpcJitProvisioningInterceptor().SetLogger(logger).SetProvisioner(provisioner).Build()
+			legacy, err := auth.NewEvaluator().SetManagedServiceAccountResolver(serviceaccounts.ResolveAuthorization).Build()
 			Expect(err).ToNot(HaveOccurred())
-			evaluator, err := auth.NewEvaluator().SetManagedServiceAccountResolver(serviceaccounts.ResolveAuthorization).Build()
+			var evaluator auth.AuthorizationEvaluator = legacy
+			var roleEvaluator *auth.RoleBindingEvaluator
+			if enabled {
+				permissions, err := catalog.Build(protoregistry.GlobalFiles)
+				Expect(err).ToNot(HaveOccurred())
+				resolver, err := authz.NewResolver(dao.GrantStore{RequireLinkedUsers: true}, permissions)
+				Expect(err).ToNot(HaveOccurred())
+				roleEvaluator = auth.NewRoleBindingEvaluator(legacy, resolver, issuer)
+				evaluator = roleEvaluator
+			}
+			jit, err := auth.NewGrpcJitProvisioningInterceptor().SetLogger(logger).SetProvisioner(provisioner).
+				SetRoleBindingEvaluator(roleEvaluator).Build()
 			Expect(err).ToNot(HaveOccurred())
 			projects, err := dao.NewMetadataFetcher().SetLogger(logger).SetTable("projects").Build()
 			Expect(err).ToNot(HaveOccurred())
@@ -427,10 +444,14 @@ var _ = Describe("Production request transaction boundary", func() {
 			Expect(err).ToNot(HaveOccurred())
 			validationInterceptor, err := validation.NewProtovalidateInterceptor().SetLogger(logger).Build()
 			Expect(err).ToNot(HaveOccurred())
+			first, second := authz.UnaryServer, jit.UnaryServer
+			if enabled {
+				first, second = jit.UnaryServer, authz.UnaryServer
+			}
 			server := itesting.NewServer(grpc.ChainUnaryInterceptor(
 				panicInterceptor.UnaryServer, metricsInterceptor.UnaryServer, loggingInterceptor.UnaryServer,
 				validationInterceptor.UnaryServer, tx.UnaryServer, authn.UnaryServer,
-				authz.UnaryServer, jit.UnaryServer, billingAvailability, refs.UnaryServer,
+				first, second, billingAvailability, refs.UnaryServer,
 			))
 			DeferCleanup(server.Stop)
 			_, err = RegisterResourceServers(ctx, server.Registrar(), ResourceServerDeps{
@@ -457,6 +478,37 @@ var _ = Describe("Production request transaction boundary", func() {
 		Expect(observer.QueryRow(ctx, `select count(*) from changes where "table" = 'users' and data->>'name' = $1`, username).Scan(&count)).To(Succeed())
 		Expect(count).To(Equal(expected), "transactional User changes row")
 	}
+
+	It("provisions one User and default RoleBinding on concurrent first requests and enforces the grant", func() {
+		const username = "role-binding-first-login"
+		poolConfig := pool.Config()
+		poolConfig.MaxConns = 1
+		limitedPool, err := pgxpool.NewWithConfig(ctx, poolConfig)
+		Expect(err).ToNot(HaveOccurred())
+		DeferCleanup(limitedPool.Close)
+		manager, err = database.NewTxManager().SetLogger(logger).SetPool(limitedPool).Build()
+		Expect(err).ToNot(HaveOccurred())
+
+		client := newClient(billing.NewProvider("", nil, nil), true)
+		identity := caller(username, true)
+		projects := publicv1.NewProjectsClient(client)
+		results := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := projects.List(identity, &publicv1.ProjectsListRequest{})
+				results <- err
+			}()
+		}
+		for range 2 {
+			Eventually(results).Should(Receive(Succeed()))
+		}
+		assertUserEffects(username, 1)
+		var count int
+		Expect(observer.QueryRow(ctx, `select count(*) from role_bindings where tenant = $1 and name like 'onboarding-%'`, tenantID).Scan(&count)).To(Succeed())
+		Expect(count).To(Equal(1))
+		_, err = privatev1.NewTenantsClient(client).List(identity, &privatev1.TenantsListRequest{})
+		Expect(grpcstatus.Code(err)).To(Equal(grpccodes.PermissionDenied))
+	})
 
 	It("rolls back real eligible JIT writes after missing-reference and ordinary handler errors", func() {
 		client := publicv1.NewRoleBindingsClient(newClient(billing.NewProvider("", nil, nil)))

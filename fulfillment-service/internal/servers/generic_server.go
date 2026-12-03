@@ -884,6 +884,23 @@ func (s *GenericServer[O]) logFinalizerChange(ctx context.Context, id string, cu
 	tx.OnCommit(log)
 }
 
+// checkRoleBindingTenantScope enforces the role-binding authorization rule that updates stay
+// within the tenants granted to the caller. Requests authorized by the legacy evaluator are
+// not affected.
+func checkRoleBindingTenantScope(ctx context.Context, currentTenant, assignedTenant string) error {
+	subject := auth.RoleBindingSubject(ctx)
+	if subject == nil {
+		return nil
+	}
+	if !subject.Tenants.Contains(currentTenant) {
+		return grpcstatus.Error(grpccodes.PermissionDenied, "operation is not permitted in the object's tenant")
+	}
+	if assignedTenant != currentTenant {
+		return grpcstatus.Error(grpccodes.InvalidArgument, "resource tenant cannot change")
+	}
+	return nil
+}
+
 func (s *GenericServer[O]) updateWithCandidatePreparation(
 	ctx context.Context,
 	request any,
@@ -1017,6 +1034,9 @@ func (s *GenericServer[O]) updateWithCandidatePreparation(
 	// Only check the tenant restriction when the tenant is changing — existing objects
 	// in reserved tenants can be updated in place but cannot be moved into them.
 	currentTenant := s.getMetadata(currentObject).GetTenant()
+	if err := checkRoleBindingTenantScope(ctx, currentTenant, assignedTenant); err != nil {
+		return err
+	}
 	if assignedTenant != currentTenant {
 		if err = s.checkAllowedTenant(assignedTenant); err != nil {
 			return err

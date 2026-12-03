@@ -1571,6 +1571,8 @@ var _ = Describe("Role mutation decisions in the authorization interceptor", fun
 		Entry("private Role Delete", privatev1.Roles_Delete_FullMethodName, writeDecision),
 		Entry("public RoleBinding Delete", publicv1.RoleBindings_Delete_FullMethodName, writeDecision),
 		Entry("private RoleBinding Delete", privatev1.RoleBindings_Delete_FullMethodName, writeDecision),
+		Entry("private Tenant Create", privatev1.Tenants_Create_FullMethodName, writeDecision),
+		Entry("private Tenant Update", privatev1.Tenants_Update_FullMethodName, writeDecision),
 		Entry("read", publicv1.Roles_Get_FullMethodName, nil),
 	)
 })

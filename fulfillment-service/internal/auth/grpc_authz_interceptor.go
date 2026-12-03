@@ -27,7 +27,6 @@ import (
 	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/osac-project/osac/fulfillment-service/internal/authz"
 	"github.com/osac-project/osac/fulfillment-service/internal/collections"
 	"github.com/osac-project/osac/fulfillment-service/internal/reflection"
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
@@ -301,7 +300,7 @@ func (i *GrpcAuthzInterceptor) authorizeWithToken(ctx context.Context, method st
 	// Store subject in context
 	result = ContextWithSubject(ctx, subject)
 	result = ContextWithAuthenticationMethod(result, authContext.AuthMethod)
-	result = withRoleMutationDecision(result, method, decision.TenantGrants)
+	result = withRoleMutationDecision(result, method, decision)
 
 	logger.DebugContext(
 		result,
@@ -324,14 +323,19 @@ var roleMutationMethods = collections.NewSet(
 	privatev1.RoleBindings_Create_FullMethodName,
 	privatev1.RoleBindings_Update_FullMethodName,
 	privatev1.RoleBindings_Delete_FullMethodName,
+	privatev1.Tenants_Create_FullMethodName,
+	privatev1.Tenants_Update_FullMethodName,
 )
 
 func withRoleMutationDecision(ctx context.Context, method string,
-	tenantGrants map[string]*authz.Grants) context.Context {
-	if tenantGrants == nil || !roleMutationMethods.Contains(method) {
+	decision *AuthzDecision) context.Context {
+	if decision.TenantGrants == nil || !roleMutationMethods.Contains(method) {
 		return ctx
 	}
-	return ContextWithRoleMutationDecision(ctx, RoleMutationDecision{Grants: tenantGrants})
+	return ContextWithRoleMutationDecision(ctx, RoleMutationDecision{
+		Grants:        decision.TenantGrants,
+		PlatformGrant: decision.PlatformGrant,
+	})
 }
 
 // extractId tries to extract the identifier of the object from the incoming request message. For get and delete
@@ -410,6 +414,11 @@ func (i *GrpcAuthzInterceptor) buildContextExtensions(ctx context.Context, authC
 		// The OPA policy iterates over the user's tenants to check manager group membership.
 		if method == "/osac.public.v1.ProjectMemberships/Create" {
 			authContext.Project = i.extractProjectFromRequest(request)
+			if _, enabled := i.evaluator.(*RoleBindingEvaluator); enabled {
+				if message, ok := request.(proto.Message); ok {
+					authContext.Tenant = reflection.ResolveFieldPathOr(message, "object.metadata.tenant", "")
+				}
+			}
 		}
 	}
 }
@@ -461,6 +470,7 @@ func (i *GrpcAuthzInterceptor) buildSubjectFromDecision(decision *AuthzDecision)
 		User:                  decision.SubjectUser,
 		Tenant:                decision.SubjectTenant,
 		ManagedServiceAccount: decision.ManagedServiceAccount,
+		TenantGrants:          decision.TenantGrants,
 	}
 	// Check for the universal tenant marker "*".
 	for _, tenant := range decision.SubjectTenants {
