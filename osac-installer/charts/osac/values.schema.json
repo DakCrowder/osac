@@ -1012,6 +1012,10 @@
               "items": {
                 "type": "string"
               }
+            },
+            "bootstrapProviderAdminUsername": {
+              "type": "string",
+              "description": "Existing Keycloak user who receives the first Cloud Provider Admin RoleBinding."
             }
           },
           "additionalProperties": false

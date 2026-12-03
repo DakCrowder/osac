@@ -1026,6 +1026,7 @@ func (r *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:
 		SetLogger(r.logger).
 		SetConnection(r.client).
 		SetIdpClient(idpClient).
+		SetRoleBindingAuthorizationEnabled(true).
 		Build()
 	if err != nil {
 		return fmt.Errorf("failed to create role binding reconciler function: %w", err)
@@ -1106,6 +1107,7 @@ func (r *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:
 		SetVaultLifecycle(vaultLifecycleClient).
 		SetDefaultNetworking(defaultNetworking).
 		SetProvisioningEnabled(r.args.networkingProvisioningEnabled).
+		SetRoleBindingAuthorizationEnabled(true).
 		Build()
 	if err != nil {
 		return fmt.Errorf("failed to create tenant reconciler function: %w", err)

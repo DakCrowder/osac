@@ -88,6 +88,7 @@ service:
     caBundle:
       configMap: ca-bundle
   auth:
+    bootstrapProviderAdminUsername: admin
     # issuerUrl defaults to a global.clusterDomain-backed external route URL
     # (see charts/osac/values.yaml) -- correct automatically once
     # install-osac sets --set global.clusterDomain=$(DOMAIN).

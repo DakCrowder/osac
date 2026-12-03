@@ -54,6 +54,8 @@ spec:
           value: {{ .Values.tenant.name | quote }}
         - name: TENANT_USERS
           value: {{ .Values.tenant.users | quote }}
+        - name: TENANT_ADMIN_USERNAME
+          value: {{ .Values.tenant.adminUsername | quote }}
         - name: KC_NS
           value: {{ .Values.tenant.keycloak.namespace | quote }}
         - name: KC_REALM
@@ -64,6 +66,9 @@ spec:
           value: /etc/ca-bundle/bundle.pem
         {{- include "osac-devstack.fulfillmentAuthEnv" . | nindent 8 }}
         volumeMounts:
+        - name: seed-administrator
+          mountPath: /opt/osac-bootstrap
+          readOnly: true
         - name: scripts
           mountPath: /scripts
         - name: ca-bundle
@@ -71,6 +76,9 @@ spec:
           readOnly: true
         {{- include "osac-devstack.fulfillmentAuthVolumeMount" . | nindent 8 }}
       volumes:
+      - name: seed-administrator
+        configMap:
+          name: fulfillment-seed-administrator
       - name: scripts
         configMap:
           name: {{ include "osac-devstack.fullname" . }}-scripts
