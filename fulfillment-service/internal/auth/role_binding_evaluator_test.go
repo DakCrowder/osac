@@ -105,6 +105,7 @@ func TestRoleBindingEvaluator(t *testing.T) {
 		store.systemUsers[identity.Username] = []authz.BindingGrant{providerGrant}
 		identity.Groups = nil
 		check(method, true, "*")
+		check(privatev1.Capabilities_Get_FullMethodName, true, "*")
 		identity.Issuer = "https://other-trusted-issuer.test"
 		check(method, false)
 		identity.Issuer = "https://keycloak.test"

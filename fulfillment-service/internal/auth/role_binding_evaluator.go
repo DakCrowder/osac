@@ -73,7 +73,8 @@ func (e *RoleBindingEvaluator) isHuman(identity *AuthContext) bool {
 }
 
 func isAuthorizationInfrastructure(method string) bool {
-	return strings.HasPrefix(method, "/grpc.reflection.") ||
+	return method == publicv1.Capabilities_Get_FullMethodName ||
+		strings.HasPrefix(method, "/grpc.reflection.") ||
 		strings.HasPrefix(method, "/metadata.") ||
 		strings.HasPrefix(method, "/grpc.health.")
 }
@@ -127,7 +128,8 @@ func (e *RoleBindingEvaluator) evaluateHuman(ctx context.Context, identity *Auth
 	fullMethod := strings.TrimPrefix(method, "/")
 	if system.HasRole(authz.ProviderAdminRoleID) {
 		decision.SubjectTenant = SystemTenant
-		if slices.Contains(system.Methods, fullMethod) {
+		// Capabilities is intentionally excluded from the grant catalog.
+		if method == privatev1.Capabilities_Get_FullMethodName || slices.Contains(system.Methods, fullMethod) {
 			decision.Allowed = true
 			decision.SubjectTenants = []string{"*"}
 			decision.PlatformGrant = system

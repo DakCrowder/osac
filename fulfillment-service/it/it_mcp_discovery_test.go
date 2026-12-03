@@ -206,7 +206,17 @@ var _ = Describe("MCP authorized discovery", func() {
 
 func grantMCPDiscoveryTenantAdmin(ctx context.Context, username string) func(context.Context) {
 	GinkgoHelper()
-	return grantFixtureTenantAdmin(ctx, usersGroup, fixtureUserID(ctx, usersGroup, username))
+	tenant := usersGroup
+	if tenants := OIDCTenants[username]; len(tenants) > 0 {
+		Expect(tenants).To(HaveLen(1))
+		tenant = tenants[0]
+	}
+	connection, err := tool.MakeUserConnection(ctx, username, usersPassword)
+	Expect(err).ToNot(HaveOccurred())
+	DeferCleanup(connection.Close)
+	_, err = publicv1.NewProjectsClient(connection).List(ctx, publicv1.ProjectsListRequest_builder{Limit: new(int32(1))}.Build())
+	Expect(err).ToNot(HaveOccurred())
+	return grantFixtureTenantAdmin(ctx, tenant, fixtureUserID(ctx, tenant, username))
 }
 
 func createMCPDiscoveryProject(
