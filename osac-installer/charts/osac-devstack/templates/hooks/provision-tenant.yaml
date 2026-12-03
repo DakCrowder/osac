@@ -23,6 +23,12 @@ spec:
       serviceAccountName: {{ include "osac-devstack.serviceAccountName" . }}
       restartPolicy: OnFailure
       initContainers:
+      - name: install-grpcurl
+        image: docker.io/fullstorydev/grpcurl:v1.9.3-alpine
+        command: ["/bin/sh", "-ec", "cp -L /bin/grpcurl /opt/osac-bootstrap-bin/grpcurl"]
+        volumeMounts:
+        - name: bootstrap-bin
+          mountPath: /opt/osac-bootstrap-bin
       - name: wait-keycloak
         image: {{ .Values.cliImage }}
         command: ["/bin/bash", "-c"]
@@ -66,6 +72,9 @@ spec:
           value: /etc/ca-bundle/bundle.pem
         {{- include "osac-devstack.fulfillmentAuthEnv" . | nindent 8 }}
         volumeMounts:
+        - name: bootstrap-bin
+          mountPath: /opt/osac-bootstrap-bin
+          readOnly: true
         - name: seed-administrator
           mountPath: /opt/osac-bootstrap
           readOnly: true
@@ -76,6 +85,8 @@ spec:
           readOnly: true
         {{- include "osac-devstack.fulfillmentAuthVolumeMount" . | nindent 8 }}
       volumes:
+      - name: bootstrap-bin
+        emptyDir: {}
       - name: seed-administrator
         configMap:
           name: fulfillment-seed-administrator

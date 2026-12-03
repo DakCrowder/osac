@@ -23,6 +23,12 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
+      - name: install-grpcurl
+        image: docker.io/fullstorydev/grpcurl:v1.9.3-alpine
+        command: ["/bin/sh", "-ec", "cp -L /bin/grpcurl /opt/osac-bootstrap-bin/grpcurl"]
+        volumeMounts:
+        - name: bootstrap-bin
+          mountPath: /opt/osac-bootstrap-bin
       {{- include "osac.waitForFulfillment" . | nindent 6 }}
       containers:
       - name: bootstrap-provider-admin
@@ -48,6 +54,9 @@ spec:
           value: {{ .Values.service.auth.bootstrapProviderAdminUsername | quote }}
         {{- include "osac.fulfillmentAuthEnv" . | nindent 8 }}
         volumeMounts:
+        - name: bootstrap-bin
+          mountPath: /opt/osac-bootstrap-bin
+          readOnly: true
         - name: seed-administrator
           mountPath: /opt/osac-bootstrap
           readOnly: true
@@ -68,6 +77,8 @@ spec:
             cpu: 200m
             memory: 256Mi
       volumes:
+      - name: bootstrap-bin
+        emptyDir: {}
       - name: seed-administrator
         configMap:
           name: fulfillment-seed-administrator
