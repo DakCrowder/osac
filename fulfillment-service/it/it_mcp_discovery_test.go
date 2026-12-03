@@ -18,7 +18,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -207,44 +206,7 @@ var _ = Describe("MCP authorized discovery", func() {
 
 func grantMCPDiscoveryTenantAdmin(ctx context.Context, username string) func(context.Context) {
 	GinkgoHelper()
-
-	role := getOrCreateKeycloakTenantAdminRole(ctx)
-	roleID, ok := role["id"].(string)
-	Expect(ok).To(BeTrue())
-	Expect(roleID).ToNot(BeEmpty())
-
-	keycloakUserID, err := tool.keycloakEnsureUserReady(ctx, username)
-	Expect(err).ToNot(HaveOccurred())
-	mappingPath := fmt.Sprintf("/users/%s/role-mappings/realm", keycloakUserID)
-	mappingStatus, mappingBody, err := tool.KeycloakAdminRequest(ctx, http.MethodGet, mappingPath, nil)
-	Expect(err).ToNot(HaveOccurred())
-	Expect(mappingStatus).To(Equal(http.StatusOK))
-
-	var mappings []map[string]any
-	Expect(json.Unmarshal(mappingBody, &mappings)).To(Succeed())
-	for _, mapping := range mappings {
-		mappingID, ok := mapping["id"].(string)
-		if ok && mappingID == roleID {
-			return func(context.Context) {}
-		}
-	}
-
-	code, _, err := tool.KeycloakAdminRequest(ctx, http.MethodPost, mappingPath, []map[string]any{role})
-	Expect(err).ToNot(HaveOccurred())
-	Expect(code).To(Equal(http.StatusNoContent))
-
-	var revoked bool
-	revoke := func(ctx context.Context) {
-		if revoked {
-			return
-		}
-		revoked = true
-		code, _, err := tool.KeycloakAdminRequest(ctx, http.MethodDelete, mappingPath, []map[string]any{role})
-		Expect(err).ToNot(HaveOccurred())
-		Expect(code).To(Equal(http.StatusNoContent))
-	}
-	DeferCleanup(revoke)
-	return revoke
+	return grantFixtureTenantAdmin(ctx, usersGroup, fixtureUserID(ctx, usersGroup, username))
 }
 
 func createMCPDiscoveryProject(
