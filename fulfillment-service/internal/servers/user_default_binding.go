@@ -16,14 +16,11 @@ package servers
 import (
 	"context"
 	"errors"
-	"fmt"
 
-	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/osac-project/osac/fulfillment-service/internal/auth"
-	"github.com/osac-project/osac/fulfillment-service/internal/database"
 	"github.com/osac-project/osac/fulfillment-service/internal/database/dao"
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
 )
@@ -44,25 +41,12 @@ func prepareUserAuthorization(ctx context.Context, current, candidate *privatev1
 	if isDryRun(ctx) {
 		return nil
 	}
-	tx, err := database.TxFromContext(ctx)
-	if err != nil {
-		return err
-	}
-	// Serialize creates across explicit onboarding and first login by tenant and username.
-	if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock(hashtextextended(jsonb_build_array($1::text, $2::text)::text, 0))", tenant, username); err != nil {
-		return err
-	}
-	var exists, live bool
-	err = tx.QueryRow(ctx, `
-		select count(*) > 0, coalesce(bool_or(deletion_timestamp = 'epoch'), false)
-		from users
-		where tenant = $1 and data -> 'spec' ->> 'username' = $2
-	`, tenant, username).Scan(&exists, &live)
+	exists, live, err := dao.LockAndCheckUser(ctx, tenant, username)
 	if err != nil {
 		return err
 	}
 	if live {
-		return status.Error(codes.AlreadyExists, "username already exists in the tenant")
+		return &auth.UsernameAlreadyExistsError{}
 	}
 	if exists {
 		return status.Error(codes.Unavailable, "user deletion is still in progress")
@@ -74,7 +58,7 @@ func prepareUserAuthorization(ctx context.Context, current, candidate *privatev1
 // the tenant default Role.
 const DefaultBindingPrefix = "onboarding-"
 
-func assignUserDefaultRole(ctx context.Context, bindings *dao.GenericDAO[*privatev1.RoleBinding], user *privatev1.User) (err error) {
+func assignUserDefaultRole(ctx context.Context, bindings *dao.GenericDAO[*privatev1.RoleBinding], user *privatev1.User) error {
 	tenant := user.GetMetadata().GetTenant()
 	if !auth.DefaultAllowedTenants.Contains(tenant) {
 		return nil
@@ -82,33 +66,11 @@ func assignUserDefaultRole(ctx context.Context, bindings *dao.GenericDAO[*privat
 	if user.GetSpec().GetUsername() == tenant+"-osac-break-glass" && auth.IsControllerServiceAccount(ctx) {
 		return nil
 	}
-	tx, err := database.TxFromContext(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.ReportError(&err)
-	var roleID string
-	err = tx.QueryRow(ctx, `
-		select coalesce(t.data #>> '{spec,default_role,id}', shared.data #>> '{spec,default_role,id}', '')
-		from tenants t cross join tenants shared
-		where t.id = $1 and t.deletion_timestamp = 'epoch' and shared.id = 'shared'
-	`, tenant).Scan(&roleID)
-	if err != nil {
-		return fmt.Errorf("read tenant default role: %w", err)
-	}
-	if roleID == "" {
-		return nil
-	}
-	var roleName, roleTenant string
-	err = tx.QueryRow(ctx, `
-		select name, tenant from roles
-		where id = $1 and tenant in ($2, 'shared') and deletion_timestamp = 'epoch'
-		for share
-	`, roleID, tenant).Scan(&roleName, &roleTenant)
-	if errors.Is(err, pgx.ErrNoRows) {
+	role, err := dao.ResolveUserDefaultRole(ctx, tenant)
+	if _, ok := errors.AsType[*dao.ErrNotFound](err); ok {
 		return status.Error(codes.FailedPrecondition, "tenant default Role is unavailable")
 	}
-	if err != nil {
+	if err != nil || role == nil {
 		return err
 	}
 
@@ -118,7 +80,7 @@ func assignUserDefaultRole(ctx context.Context, bindings *dao.GenericDAO[*privat
 			Creator: auth.SystemTenant, Project: user.GetMetadata().GetProject(),
 		}.Build(),
 		Spec: privatev1.RoleBindingSpec_builder{
-			Role: privatev1.RoleReference_builder{Id: roleID, Name: roleName, Tenant: roleTenant, Shared: roleTenant == auth.SharedTenant}.Build(),
+			Role: role,
 			Users: []*privatev1.UserReference{privatev1.UserReference_builder{
 				Id: user.GetId(), Name: user.GetMetadata().GetName(), Tenant: tenant,
 			}.Build()},

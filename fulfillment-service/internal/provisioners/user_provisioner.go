@@ -15,15 +15,15 @@ package provisioners
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
 	"github.com/golang-jwt/jwt/v5"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/osac-project/osac/fulfillment-service/internal/auth"
 	"github.com/osac-project/osac/fulfillment-service/internal/database"
+	"github.com/osac-project/osac/fulfillment-service/internal/database/dao"
 	"github.com/osac-project/osac/fulfillment-service/internal/utils"
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
 )
@@ -79,7 +79,7 @@ func (b *UserProvisionerBuilder) Build() (result *UserProvisioner, err error) {
 // that the user controller watches. The controller will reconcile the user and
 // populate the keycloak_user_id in the status.
 func (p *UserProvisioner) Provision(ctx context.Context, username, tenant string, claims jwt.MapClaims) error {
-	exists, err := p.userExists(ctx, username, tenant)
+	exists, err := dao.HasLiveUser(ctx, tenant, username)
 	if err != nil {
 		return fmt.Errorf("failed to check if user exists: %w", err)
 	}
@@ -132,37 +132,14 @@ func (p *UserProvisioner) Provision(ctx context.Context, username, tenant string
 		})
 		return err
 	})
+	if _, ok := errors.AsType[*auth.UsernameAlreadyExistsError](err); ok {
+		return nil
+	}
 	if err != nil {
-		if status.Code(err) == codes.AlreadyExists {
-			// A concurrent create can win, or an unrelated user can hold the sanitized name.
-			live, checkErr := p.userExists(ctx, username, tenant)
-			if checkErr != nil {
-				return fmt.Errorf("failed to check if user exists after create conflict: %w", checkErr)
-			}
-			if live {
-				return nil
-			}
-		}
 		return fmt.Errorf("failed to create user: %w", err)
 	}
 
 	return nil
-}
-
-func (p *UserProvisioner) userExists(ctx context.Context, username, tenant string) (bool, error) {
-	tx, err := database.TxFromContext(ctx)
-	if err != nil {
-		return false, err
-	}
-	var exists bool
-	err = tx.QueryRow(ctx, `
-        select exists (
-            select 1 from users
-            where tenant = $1 and data -> 'spec' ->> 'username' = $2
-              and deletion_timestamp = 'epoch'
-        )
-    `, tenant, username).Scan(&exists)
-	return exists, err
 }
 
 // sanitizeForDNS1123 converts a username to a DNS-1123 compliant name.

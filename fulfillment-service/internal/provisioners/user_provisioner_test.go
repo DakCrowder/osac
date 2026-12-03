@@ -106,6 +106,7 @@ var _ = BeforeEach(func() {
 
 	// Create a context with a mock transaction:
 	mockTx = database.NewMockTx(ctrl)
+	mockTx.EXPECT().ReportError(gomock.Any()).AnyTimes()
 	mockTx.EXPECT().Savepoint(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(ctx context.Context, fn func(context.Context) error) error {
 			return fn(ctx)
@@ -247,29 +248,19 @@ var _ = Describe("UserProvisioner", func() {
 			Expect(user.GetSpec().GetEmail()).To(Equal(""))
 		})
 
-		It("Handles AlreadyExists error during concurrent creation", func() {
-			claims := jwt.MapClaims{
-				"email": "concurrent@example.com",
-			}
+		DescribeTable("Handles create conflicts with one live-user lookup",
+			func(createErr error, wantCode codes.Code) {
+				mockTx.EXPECT().QueryRow(gomock.Any(), gomock.Any(), auth.SystemTenant, "concurrent").
+					Return(existenceRow{})
+				usersServer.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil, createErr)
 
-			// Mock the existence check to report no users (race window), then the
-			// post-conflict re-check to find the concurrent winner's committed user
-			checks := 0
-			mockTx.EXPECT().QueryRow(gomock.Any(), gomock.Any(), auth.SystemTenant, "concurrent").
-				DoAndReturn(func(context.Context, string, ...any) pgx.Row {
-					checks++
-					return existenceRow{exists: checks > 1}
-				}).Times(2)
-
-			// Mock Create to return AlreadyExists (another request won the race)
-			usersServer.EXPECT().
-				Create(gomock.Any(), gomock.Any()).
-				Return(nil, status.Error(codes.AlreadyExists, "user already exists"))
-
-			// Should not return error (the concurrent winner holds the same user)
-			err := prov.Provision(ctx, "concurrent", auth.SystemTenant, claims)
-			Expect(err).ToNot(HaveOccurred())
-		})
+				err := prov.Provision(ctx, "concurrent", auth.SystemTenant, jwt.MapClaims{})
+				Expect(status.Code(err)).To(Equal(wantCode))
+			},
+			Entry("accepts a concurrent create of the same username", &auth.UsernameAlreadyExistsError{}, codes.OK),
+			Entry("propagates an untyped conflict",
+				status.Error(codes.AlreadyExists, (&auth.UsernameAlreadyExistsError{}).Error()), codes.AlreadyExists),
+		)
 
 		It("Sanitizes username for DNS-1123 compliance in metadata.name", func() {
 			claims := jwt.MapClaims{

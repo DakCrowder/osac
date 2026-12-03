@@ -299,18 +299,23 @@ var _ = Describe("RoleBinding grant resolution with PostgreSQL", func() {
 		return response.GetObject()
 	}
 
-	// userSeed describes a User row persisted directly through the DAO in the test tenant.
+	// userSeed describes a User row persisted directly through the DAO.
 	type userSeed struct {
+		tenant     string
 		name       string
 		username   string
 		finalizers []string
 	}
 
 	createUser := func(seed userSeed) *privatev1.User {
+		tenant := seed.tenant
+		if tenant == "" {
+			tenant = testTenant
+		}
 		response, err := usersDAO.Create().SetObject(privatev1.User_builder{
 			Metadata: privatev1.Metadata_builder{
 				Name:       seed.name,
-				Tenant:     testTenant,
+				Tenant:     tenant,
 				Finalizers: seed.finalizers,
 			}.Build(),
 			Spec: privatev1.UserSpec_builder{Username: seed.username}.Build(),
@@ -330,6 +335,14 @@ var _ = Describe("RoleBinding grant resolution with PostgreSQL", func() {
 			Expect(err).ToNot(HaveOccurred())
 			provisioner, err = provisioners.NewUserProvisioner().SetLogger(logger).SetUsersServer(users).Build()
 			Expect(err).ToNot(HaveOccurred())
+		})
+
+		It("provisions in the home tenant when the username exists in another visible tenant", func() {
+			const username = "shared-username"
+			createUser(userSeed{tenant: auth.SharedTenant, name: username, username: username})
+
+			Expect(provisioner.Provision(ctx, username, testTenant, jwt.MapClaims{"sub": "home-subject"})).To(Succeed())
+			Expect(defaultBindings(username)).To(HaveLen(1))
 		})
 
 		It("retries after user deletion and then creates a replacement User and grant", func() {
