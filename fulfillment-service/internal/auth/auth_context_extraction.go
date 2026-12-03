@@ -37,6 +37,7 @@ func ExtractAuthContext(token *jwt.Token) (*AuthContext, error) {
 	_, kube := claims["kubernetes.io"]
 
 	authContext := &AuthContext{}
+	authContext.Issuer, _ = claims["iss"].(string)
 	authContext.extractManagedServiceAccountClaims(claims)
 
 	if kube {
@@ -45,7 +46,7 @@ func ExtractAuthContext(token *jwt.Token) (*AuthContext, error) {
 		authContext.Groups = claimAsAnySlice(claims, "groups")
 	} else {
 		authContext.AuthMethod = "jwt"
-		authContext.Issuer, _ = claims["iss"].(string)
+		authContext.IdentityID, _ = claims["sub"].(string)
 		authContext.AuthorizedParty, _ = claims["azp"].(string)
 		authContext.ClientID, _ = claims["client_id"].(string)
 		if audiences, err := claims.GetAudience(); err == nil {

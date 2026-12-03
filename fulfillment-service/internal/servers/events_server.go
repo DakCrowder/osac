@@ -33,6 +33,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 
 	"github.com/osac-project/osac/fulfillment-service/internal/auth"
+	"github.com/osac-project/osac/fulfillment-service/internal/database"
 	"github.com/osac-project/osac/fulfillment-service/internal/database/dao"
 	"github.com/osac-project/osac/fulfillment-service/internal/packages"
 	"github.com/osac-project/osac/fulfillment-service/internal/util"
@@ -270,7 +271,12 @@ func (s *EventsServer) newSubscription(
 		err = grpcstatus.Error(grpccodes.Internal, "failed to determine tenant")
 		return
 	}
-	visibility, err := s.tenancyLogic.DetermineVisibility(ctx)
+	var visibility *auth.Visibility
+	if _, txErr := database.TxManagerFromContext(ctx); txErr == nil {
+		visibility, err = database.WithNewTx(ctx, s.tenancyLogic.DetermineVisibility)
+	} else {
+		visibility, err = s.tenancyLogic.DetermineVisibility(ctx)
+	}
 	if err != nil {
 		cancel()
 		logger.ErrorContext(ctx, "Failed to determine visibility", slog.Any("error", err))

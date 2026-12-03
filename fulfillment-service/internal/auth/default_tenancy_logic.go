@@ -122,8 +122,8 @@ func (p *DefaultTenancyLogic) DetermineVisibility(ctx context.Context) (result *
 	}
 
 	// Check if the user has the tenant-admin role. If so, grant full access to all projects in their tenants.
-	if IsTenantAdmin(ctx) {
-		for _, tenant := range subject.Tenants.Inclusions() {
+	for _, tenant := range subject.Tenants.Inclusions() {
+		if IsTenantAdminIn(ctx, tenant) {
 			builder.SetTotalProjectVisibility(tenant)
 		}
 	}
@@ -187,29 +187,26 @@ func (p *DefaultTenancyLogic) addProjectsFromToken(ctx context.Context, builder 
 		return
 	}
 
-	// The organization claim can be an object mapping tenant names to group arrays
-	orgMap, ok := authContext.Organization.(map[string]any)
-	if !ok {
+	subject := SubjectFromContext(ctx)
+	if subject.TenantGrants != nil {
+		tenants := ordinaryOrganizations(authContext).Inclusions()
+		for _, tenant := range tenants {
+			if subject.Tenants.Contains(tenant) {
+				p.addProjectsFromTenantGroups(tenant, projectGroupsForTenant(authContext, tenant, len(tenants) == 1), builder)
+			}
+		}
 		return
 	}
-
-	for tenant, value := range orgMap {
-		p.addProjectsFromTenantGroups(tenant, value, builder)
+	// Legacy visibility uses organization-scoped groups only.
+	orgMap, _ := authContext.Organization.(map[string]any)
+	for tenant := range orgMap {
+		if subject.Tenants.Contains(tenant) {
+			p.addProjectsFromTenantGroups(tenant, projectGroupsForTenant(authContext, tenant, false), builder)
+		}
 	}
 }
 
-// addProjectsFromTenantGroups processes groups for a single tenant and adds visible projects.
-func (p *DefaultTenancyLogic) addProjectsFromTenantGroups(tenant string, tenantValue any, builder *VisibilityBuilder) {
-	tenantData, ok := tenantValue.(map[string]any)
-	if !ok {
-		return
-	}
-
-	groups, ok := tenantData["groups"].([]any)
-	if !ok {
-		return
-	}
-
+func (p *DefaultTenancyLogic) addProjectsFromTenantGroups(tenant string, groups []any, builder *VisibilityBuilder) {
 	for _, group := range groups {
 		groupStr, ok := group.(string)
 		if !ok {
