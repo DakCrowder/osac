@@ -210,6 +210,16 @@ var _ = Describe("OAuth discovery tool", func() {
 			Expect(metadata).To(BeNil())
 		})
 
+		It("preserves a transient discovery failure across fallback", func() {
+			makeServer("", http.StatusServiceUnavailable)
+			server.RouteToHandler(http.MethodGet, "/.well-known/openid-configuration", RespondWith(http.StatusNotFound, ""))
+			tool, err := NewDiscoveryTool().SetLogger(logger).SetIssuer(server.URL()).Build()
+			Expect(err).NotTo(HaveOccurred())
+			metadata, err := tool.Discover(ctx)
+			Expect(metadata).To(BeNil())
+			Expect(err).To(MatchError(ErrIssuerUnavailable))
+		})
+
 		It("Returns error for invalid issuer URL", func() {
 			tool, err := NewDiscoveryTool().
 				SetLogger(logger).

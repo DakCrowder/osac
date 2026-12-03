@@ -24,6 +24,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/osac-project/osac/fulfillment-service/internal/apiclient"
 	"github.com/osac-project/osac/fulfillment-service/internal/auth"
@@ -488,6 +490,15 @@ func (c *Client) RemoveTenantRolesFromUser(ctx context.Context, tenantName, user
 
 	response, err := c.httpClient.DoRequest(ctx, http.MethodDelete, fmt.Sprintf("/admin/realms/%s/users/%s/role-mappings/realm", c.realmName, url.PathEscape(userID)), kcRoles)
 	if err != nil {
+		var apiErr *apiclient.APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			var body struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal([]byte(apiErr.Body), &body) == nil && body.Error == "User not found" {
+				return status.Error(codes.NotFound, "Keycloak user not found during realm role removal")
+			}
+		}
 		return fmt.Errorf("failed to remove realm roles from user: %w", err)
 	}
 	defer response.Body.Close()

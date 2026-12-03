@@ -158,6 +158,7 @@ func (t *DiscoveryTool) Discover(ctx context.Context) (result *ServerMetadata, e
 		"Failed to discover endpoints using OAuth",
 		slog.Any("error", err),
 	)
+	oauthUnavailable := errors.Is(err, ErrIssuerUnavailable)
 	result, err = t.discover(ctx, "openid-configuration")
 	if err == nil {
 		t.logger.DebugContext(
@@ -171,7 +172,11 @@ func (t *DiscoveryTool) Discover(ctx context.Context) (result *ServerMetadata, e
 		"Failed to discover endpoints using OIDC",
 		slog.Any("error", err),
 	)
-	err = fmt.Errorf("failed to discover endpoints using OAuth or OIDC")
+	if oauthUnavailable || errors.Is(err, ErrIssuerUnavailable) {
+		err = fmt.Errorf("failed to discover endpoints using OAuth or OIDC: %w", ErrIssuerUnavailable)
+		return
+	}
+	err = errors.New("failed to discover endpoints using OAuth or OIDC")
 	return
 }
 
@@ -198,6 +203,9 @@ func (t *DiscoveryTool) discover(ctx context.Context, endpoint string) (result *
 	}
 	response, err := t.httpClient.Do(request)
 	if err != nil {
+		if isIssuerTransportError(err) {
+			return nil, ErrIssuerUnavailable
+		}
 		t.logger.ErrorContext(
 			ctx,
 			"Failed to fetch metadata",
@@ -209,6 +217,9 @@ func (t *DiscoveryTool) discover(ctx context.Context, endpoint string) (result *
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		if isTransientIssuerStatus(response.StatusCode) {
+			return nil, fmt.Errorf("%w: metadata endpoint returned HTTP %d", ErrIssuerUnavailable, response.StatusCode)
+		}
 		err = fmt.Errorf("failed to fetch metadata from '%s': %s", metadataUrl, response.Status)
 		return
 	}

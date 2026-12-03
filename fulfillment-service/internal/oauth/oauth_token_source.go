@@ -25,6 +25,7 @@ import (
 	"io"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -144,6 +145,20 @@ type endpointError struct {
 
 func (r *endpointError) Error() string {
 	return fmt.Sprintf("%s: %s", r.ErrorCode, r.ErrorDescription)
+}
+
+// ErrIssuerUnavailable marks a transient failure contacting the OAuth issuer.
+var ErrIssuerUnavailable = errors.New("OAuth issuer temporarily unavailable")
+
+func isTransientIssuerStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code >= http.StatusInternalServerError && code < 600
+}
+
+func isIssuerTransportError(err error) bool {
+	var opErr *net.OpError
+	var dnsErr *net.DNSError
+	return errors.As(err, &opErr) || errors.As(err, &dnsErr) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // NewTokenSource creates a builder that can then be used to configure and create a token source that uses OAuth
@@ -801,7 +816,11 @@ func (s *TokenSource) sendForm(ctx context.Context, endpoint string, form any, r
 	// wrap provider-controlled details. This also covers refresh requests.
 	if s.flow == CredentialsFlow {
 		if err != nil {
-			return s.grantErrorCause(err, "token endpoint request failed")
+			safeErr := s.grantErrorCause(err, "token endpoint request failed")
+			if isIssuerTransportError(err) {
+				return fmt.Errorf("%w: %w", ErrIssuerUnavailable, safeErr)
+			}
+			return safeErr
 		}
 		defer response.Body.Close()
 		return s.decodeGrantResponse(response, result)
@@ -850,6 +869,9 @@ func (s *TokenSource) decodeGrantResponse(response *http.Response, result any) e
 			return s.grantErrorCause(err, "failed to decode token endpoint response (HTTP 200)")
 		}
 		return nil
+	}
+	if isTransientIssuerStatus(status) {
+		return fmt.Errorf("%w: token endpoint rejected grant (HTTP %d)", ErrIssuerUnavailable, status)
 	}
 	if (status == http.StatusBadRequest || status == http.StatusUnauthorized) && mediaType == "application/json" {
 		var body struct {

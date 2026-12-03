@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"slices"
 
 	. "github.com/onsi/ginkgo/v2/dsl/core"
 	. "github.com/onsi/ginkgo/v2/dsl/table"
@@ -36,9 +37,19 @@ type stubStore struct {
 	afterYield func()
 }
 
-func (s *stubStore) ListUserGrants(_ context.Context, tenant, username string) iter.Seq2[BindingGrant, error] {
+func (s *stubStore) ListUserGrants(_ context.Context, tenants []string, username, _ string) iter.Seq2[BindingGrant, error] {
+	tenant := tenants[0]
 	s.calls = append(s.calls, "user:"+tenant+":"+username)
-	return s.stream()
+	return func(yield func(BindingGrant, error) bool) {
+		for grant, err := range s.stream() {
+			if err == nil {
+				grant.BindingTenant = tenant
+			}
+			if !yield(grant, err) {
+				return
+			}
+		}
+	}
 }
 
 func (s *stubStore) ListServiceAccountGrants(_ context.Context, tenant, id string) iter.Seq2[BindingGrant, error] {
@@ -115,7 +126,11 @@ var _ = Describe("Resolver", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(store.calls).To(Equal([]string{"user:tenant-a:alice"}))
 		Expect(grants.Tenant).To(Equal("tenant-a"))
-		Expect(grants.Bindings).To(Equal(store.grants))
+		expected := slices.Clone(store.grants)
+		for i := range expected {
+			expected[i].BindingTenant = "tenant-a"
+		}
+		Expect(grants.Bindings).To(Equal(expected))
 		Expect(grants.Methods).To(Equal([]string{"osac.public.v1.Clusters/Get", "osac.public.v1.Clusters/List"}))
 		Expect(store.closed).To(BeTrue())
 	})
@@ -135,6 +150,23 @@ var _ = Describe("Resolver", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(store.calls).To(Equal([]string{"service:tenant-a:account"}))
 	})
+
+	DescribeTable("retains reader and explicit grants while suppressing the onboarding writer",
+		func(readerID string, readerIsDefault bool) {
+			store.grants = []BindingGrant{
+				{RoleID: readerID, DefaultBinding: readerIsDefault, Rules: rule("osac.public.clusters", "get")},
+				{RoleID: "writer-default", DefaultBinding: true, Rules: rule("osac.public.clusters", "create")},
+				{RoleID: "explicit", Rules: rule("osac.public.clusters", "list")},
+			}
+			grants, err := resolver.Resolve(context.Background(), "tenant-a", alice)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(grants.HasRole(readerID)).To(BeTrue())
+			Expect(grants.Methods).To(Equal([]string{"osac.public.v1.Clusters/Get", "osac.public.v1.Clusters/List"}))
+		},
+		Entry("tenant-reader as the onboarding role", TenantReaderRoleID, true),
+		Entry("provider-reader as the onboarding role", ProviderReaderRoleID, true),
+		Entry("explicit tenant-reader", TenantReaderRoleID, false),
+	)
 
 	It("expands a Role once per call and observes edits on the next call", func() {
 		// An invalid second copy would fail if the same Role were expanded twice.

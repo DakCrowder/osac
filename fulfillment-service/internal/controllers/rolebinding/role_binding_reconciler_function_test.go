@@ -17,18 +17,25 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
-
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/osac-project/osac/fulfillment-service/internal/apiclient"
+	"github.com/osac-project/osac/fulfillment-service/internal/authz"
+	"github.com/osac-project/osac/fulfillment-service/internal/controllers"
 	"github.com/osac-project/osac/fulfillment-service/internal/controllers/finalizers"
 	"github.com/osac-project/osac/fulfillment-service/internal/idp"
 	"github.com/osac-project/osac/fulfillment-service/internal/masks"
+	"github.com/osac-project/osac/fulfillment-service/internal/oauth"
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
 )
 
@@ -40,6 +47,7 @@ type mockRoleBindingsClient struct {
 	updateCalled bool
 	updateReq    *privatev1.RoleBindingsUpdateRequest
 	updateErr    error
+	update       func(*privatev1.RoleBindingsUpdateRequest) (*privatev1.RoleBindingsUpdateResponse, error)
 }
 
 func (m *mockRoleBindingsClient) Update(
@@ -49,6 +57,9 @@ func (m *mockRoleBindingsClient) Update(
 ) (*privatev1.RoleBindingsUpdateResponse, error) {
 	m.updateCalled = true
 	m.updateReq = req
+	if m.update != nil {
+		return m.update(req)
+	}
 	if m.updateErr != nil {
 		return nil, m.updateErr
 	}
@@ -146,6 +157,335 @@ var _ = Describe("RoleBinding Reconciler", func() {
 		ctx = context.Background()
 		ctrl = gomock.NewController(GinkgoT())
 		DeferCleanup(ctrl.Finish)
+	})
+
+	DescribeTable("restores a removed persona when the spec changes during a requeued update", func(enabled bool) {
+		role := privatev1.Role_builder{
+			Id: authz.TenantAdminRoleID, Metadata: privatev1.Metadata_builder{Name: "tenant-admin"}.Build(),
+		}.Build()
+		users := newMockUsersClient("user-a", "retained-user")
+		users.users["user-b"] = privatev1.User_builder{Id: "user-b"}.Build()
+		persisted := privatev1.RoleBinding_builder{
+			Id: "changing-binding",
+			Metadata: privatev1.Metadata_builder{
+				Tenant: "test-org", Finalizers: []string{finalizers.Controller},
+			}.Build(),
+			Spec: privatev1.RoleBindingSpec_builder{
+				Role: privatev1.RoleReference_builder{Id: role.GetId()}.Build(), Users: userRefs("user-b", "retained-user"),
+			}.Build(),
+			Status: privatev1.RoleBindingStatus_builder{
+				State: privatev1.RoleBindingState_ROLE_BINDING_STATE_READY, Users: userRefs("user-a", "retained-user"),
+			}.Build(),
+		}.Build()
+		client := &mockRoleBindingsClient{
+			update: func(req *privatev1.RoleBindingsUpdateRequest) (*privatev1.RoleBindingsUpdateResponse, error) {
+				Expect(req.GetLock()).To(BeFalse())
+				Expect(req.GetUpdateMask().GetPaths()).To(Equal([]string{"status"}))
+				persisted.SetStatus(proto.CloneOf(req.GetObject().GetStatus()))
+				return privatev1.RoleBindingsUpdateResponse_builder{Object: persisted}.Build(), nil
+			},
+		}
+		keycloak := idp.NewMockClientInterface(ctrl)
+		gomock.InOrder(
+			keycloak.EXPECT().RemoveTenantRolesFromUser(ctx, "test-org", "keycloak-user-a", gomock.Any()).
+				DoAndReturn(func(context.Context, string, string, []*idp.Role) error {
+					persisted.GetSpec().SetUsers(userRefs("user-a", "retained-user"))
+					persisted.GetMetadata().SetVersion(persisted.GetMetadata().GetVersion() + 1)
+					return nil
+				}),
+			keycloak.EXPECT().AssignTenantRolesToUser(ctx, "test-org", "keycloak-user-a", gomock.Any()).Return(nil),
+		)
+		f := &function{
+			logger: logger, roleBindingsClient: client, maskCalculator: masks.NewCalculator().Build(),
+			rolesClient: &mockRolesClient{getResponse: privatev1.RolesGetResponse_builder{Object: role}.Build()},
+			usersClient: users, idpClient: keycloak, roleBindingsEnabled: enabled,
+		}
+		Expect(controllers.IsRequeueable(f.Run(ctx, proto.CloneOf(persisted)))).To(BeTrue())
+		Expect(persisted.GetStatus().GetState()).To(Equal(privatev1.RoleBindingState_ROLE_BINDING_STATE_PENDING))
+		userA := WithTransform((*privatev1.UserReference).GetId, Equal("user-a"))
+		retainedUser := WithTransform((*privatev1.UserReference).GetId, Equal("retained-user"))
+		Expect(persisted.GetStatus().GetUsers()).To(HaveExactElements(retainedUser))
+		Expect(persisted.GetSpec().GetUsers()).To(HaveExactElements(userA, retainedUser))
+
+		client.update = nil
+		Expect(f.Run(ctx, proto.CloneOf(persisted))).To(Succeed())
+		Expect(client.updateReq.GetObject().GetStatus().GetState()).To(Equal(privatev1.RoleBindingState_ROLE_BINDING_STATE_READY))
+		Expect(client.updateReq.GetObject().GetStatus().GetUsers()).To(HaveExactElements(userA, retainedUser))
+	},
+		Entry("legacy authorization", false),
+		Entry("RoleBinding authorization", true),
+	)
+
+	Describe("RoleBinding authorization mode", func() {
+		It("records a successful assignment after a concurrent spec edit so it can revoke the role", func() {
+			role := privatev1.Role_builder{
+				Id: authz.TenantAdminRoleID, Metadata: privatev1.Metadata_builder{Name: "tenant-admin"}.Build(),
+			}.Build()
+			persisted := privatev1.RoleBinding_builder{
+				Id: "changing-binding",
+				Metadata: privatev1.Metadata_builder{
+					Tenant: "test-org", Version: 1, Finalizers: []string{finalizers.Controller},
+				}.Build(),
+				Spec: privatev1.RoleBindingSpec_builder{
+					Role: privatev1.RoleReference_builder{Id: role.GetId()}.Build(), Users: userRefs("user-1"),
+				}.Build(),
+				Status: privatev1.RoleBindingStatus_builder{State: privatev1.RoleBindingState_ROLE_BINDING_STATE_PENDING}.Build(),
+			}.Build()
+			client := &mockRoleBindingsClient{
+				update: func(req *privatev1.RoleBindingsUpdateRequest) (*privatev1.RoleBindingsUpdateResponse, error) {
+					if req.GetLock() && req.GetObject().GetMetadata().GetVersion() != persisted.GetMetadata().GetVersion() {
+						return nil, status.Error(codes.Aborted, "binding changed")
+					}
+					Expect(req.GetUpdateMask().GetPaths()).To(HaveEach(Or(Equal("status"), HavePrefix("status."))))
+					persisted.SetStatus(proto.CloneOf(req.GetObject().GetStatus()))
+					return privatev1.RoleBindingsUpdateResponse_builder{Object: persisted}.Build(), nil
+				},
+			}
+			keycloak := idp.NewMockClientInterface(ctrl)
+			gomock.InOrder(
+				keycloak.EXPECT().AssignTenantRolesToUser(ctx, "test-org", "keycloak-user-1", gomock.Any()).
+					DoAndReturn(func(context.Context, string, string, []*idp.Role) error {
+						persisted.GetSpec().SetUsers(nil)
+						persisted.GetMetadata().SetVersion(2)
+						return nil
+					}),
+				keycloak.EXPECT().RemoveTenantRolesFromUser(ctx, "test-org", "keycloak-user-1", gomock.Any()).Return(nil),
+			)
+			f := &function{
+				logger: logger, roleBindingsClient: client, maskCalculator: masks.NewCalculator().Build(),
+				rolesClient: &mockRolesClient{getResponse: privatev1.RolesGetResponse_builder{Object: role}.Build()},
+				usersClient: newMockUsersClient("user-1"), idpClient: keycloak, roleBindingsEnabled: true,
+			}
+			Expect(f.Run(ctx, proto.CloneOf(persisted))).To(Succeed())
+			Expect(persisted.GetSpec().GetUsers()).To(BeEmpty())
+			Expect(persisted.GetStatus().GetUsers()).To(HaveExactElements(
+				WithTransform((*privatev1.UserReference).GetId, Equal("user-1")),
+			))
+			Expect(f.Run(ctx, proto.CloneOf(persisted))).To(Succeed())
+			Expect(persisted.GetStatus().GetUsers()).To(BeEmpty())
+		})
+
+		Describe("deletion cleanup", func() {
+			var (
+				binding  *privatev1.RoleBinding
+				client   *mockRoleBindingsClient
+				roles    *mockRolesClient
+				users    *mockUsersClient
+				keycloak *idp.MockClientInterface
+				f        *function
+			)
+			BeforeEach(func() {
+				role := privatev1.Role_builder{
+					Id: authz.TenantAdminRoleID, Metadata: privatev1.Metadata_builder{Name: "tenant-admin"}.Build(),
+				}.Build()
+				binding = privatev1.RoleBinding_builder{
+					Id: "deleting-binding",
+					Metadata: privatev1.Metadata_builder{
+						Tenant: "test-org", Version: 4, DeletionTimestamp: timestamppb.Now(), Finalizers: []string{finalizers.Controller},
+					}.Build(),
+					Spec: privatev1.RoleBindingSpec_builder{Role: privatev1.RoleReference_builder{Id: role.GetId()}.Build()}.Build(),
+					Status: privatev1.RoleBindingStatus_builder{
+						State: privatev1.RoleBindingState_ROLE_BINDING_STATE_READY, Users: userRefs("user-1"),
+					}.Build(),
+				}.Build()
+				client = &mockRoleBindingsClient{}
+				roles = &mockRolesClient{getResponse: privatev1.RolesGetResponse_builder{Object: role}.Build()}
+				users = newMockUsersClient("user-1")
+				keycloak = idp.NewMockClientInterface(ctrl)
+				f = &function{
+					logger: logger, roleBindingsClient: client, maskCalculator: masks.NewCalculator().Build(),
+					rolesClient: roles, usersClient: users, idpClient: keycloak, roleBindingsEnabled: true,
+				}
+			})
+
+			It("requeues transient lookups and Keycloak failures, then clears the finalizer", func() {
+				roles.getErr = status.Error(codes.Unavailable, "Roles service unavailable")
+				Expect(controllers.IsRequeueable(f.Run(ctx, binding))).To(BeTrue())
+				roles.getErr = nil
+				users.getErr = status.Error(codes.DeadlineExceeded, "Users lookup timed out")
+				Expect(controllers.IsRequeueable(f.Run(ctx, binding))).To(BeTrue())
+				users.getErr = nil
+
+				gomock.InOrder(
+					keycloak.EXPECT().RemoveTenantRolesFromUser(ctx, "test-org", "keycloak-user-1", gomock.Any()).
+						Return(&apiclient.APIError{StatusCode: http.StatusServiceUnavailable}),
+					keycloak.EXPECT().RemoveTenantRolesFromUser(ctx, "test-org", "keycloak-user-1", gomock.Any()).Return(nil),
+				)
+				Expect(controllers.IsRequeueable(f.Run(ctx, binding))).To(BeTrue())
+				Expect(hasFinalizer(binding)).To(BeTrue())
+				Expect(client.updateCalled).To(BeFalse())
+
+				Expect(f.Run(ctx, binding)).To(Succeed())
+				Expect(hasFinalizer(binding)).To(BeFalse())
+				Expect(client.updateReq.GetUpdateMask().GetPaths()).To(Equal([]string{"metadata.finalizers"}))
+				Expect(client.updateReq.GetLock()).To(BeTrue())
+				Expect(client.updateReq.GetObject().GetMetadata().GetVersion()).To(Equal(int32(4)))
+			})
+
+			It("clears the finalizer for a confirmed missing Keycloak user", func() {
+				keycloak.EXPECT().RemoveTenantRolesFromUser(ctx, "test-org", "keycloak-user-1", gomock.Any()).
+					Return(status.Error(codes.NotFound, "Keycloak user not found during realm role removal"))
+				Expect(f.Run(ctx, binding)).To(Succeed())
+				Expect(hasFinalizer(binding)).To(BeFalse())
+			})
+
+			It("surfaces a generic Keycloak 404 and retains the finalizer", func() {
+				failure := &apiclient.APIError{StatusCode: http.StatusNotFound}
+				keycloak.EXPECT().RemoveTenantRolesFromUser(ctx, "test-org", "keycloak-user-1", gomock.Any()).Return(failure)
+				err := f.Run(ctx, binding)
+				Expect(err).To(MatchError(failure))
+				Expect(controllers.IsRequeueable(err)).To(BeFalse())
+				Expect(hasFinalizer(binding)).To(BeTrue())
+				Expect(client.updateCalled).To(BeFalse())
+			})
+		})
+
+		DescribeTable("retries break-glass projection after a transient Keycloak failure", func(failure error) {
+			role := privatev1.Role_builder{
+				Id: authz.TenantIDPManagerRoleID, Metadata: privatev1.Metadata_builder{Name: "tenant-idp-manager"}.Build(),
+			}.Build()
+			binding := privatev1.RoleBinding_builder{
+				Metadata: privatev1.Metadata_builder{
+					Name: authz.BreakGlassBindingPrefix + "user-1", Tenant: "test-org", Finalizers: []string{finalizers.Controller},
+				}.Build(),
+				Spec: privatev1.RoleBindingSpec_builder{
+					Role: privatev1.RoleReference_builder{Id: role.GetId()}.Build(), Users: userRefs("user-1"),
+				}.Build(),
+			}.Build()
+			keycloak := idp.NewMockClientInterface(ctrl)
+			gomock.InOrder(
+				keycloak.EXPECT().AssignTenantRolesToUser(ctx, "test-org", "keycloak-user-1", gomock.Any()).Return(failure),
+				keycloak.EXPECT().AssignTenantRolesToUser(ctx, "test-org", "keycloak-user-1", gomock.Any()).Return(nil),
+			)
+			client := &mockRoleBindingsClient{}
+			f := &function{
+				logger: logger, roleBindingsClient: client, maskCalculator: masks.NewCalculator().Build(),
+				rolesClient: &mockRolesClient{getResponse: privatev1.RolesGetResponse_builder{Object: role}.Build()},
+				usersClient: newMockUsersClient("user-1"), idpClient: keycloak, roleBindingsEnabled: true,
+			}
+			Expect(controllers.IsRequeueable(f.Run(ctx, binding))).To(BeTrue())
+			Expect(client.updateReq.GetObject().GetStatus().GetState()).To(Equal(privatev1.RoleBindingState_ROLE_BINDING_STATE_PENDING))
+			Expect(f.Run(ctx, proto.CloneOf(client.updateReq.GetObject()))).To(Succeed())
+			Expect(client.updateReq.GetObject().GetStatus().GetState()).To(Equal(privatev1.RoleBindingState_ROLE_BINDING_STATE_READY))
+		},
+			Entry("transport error", &apiclient.RequestError{Cause: context.DeadlineExceeded}),
+			Entry("token endpoint unavailable", fmt.Errorf("failed to get authentication token: %w", oauth.ErrIssuerUnavailable)),
+			Entry("rate limited", &apiclient.APIError{StatusCode: http.StatusTooManyRequests}),
+			Entry("service unavailable", &apiclient.APIError{StatusCode: http.StatusServiceUnavailable}),
+		)
+
+		It("marks a database-only role ready without calling Keycloak", func() {
+			client := &mockRoleBindingsClient{}
+			f := &function{
+				logger: logger, roleBindingsClient: client, maskCalculator: masks.NewCalculator().Build(),
+				idpClient: idp.NewMockClientInterface(ctrl), roleBindingsEnabled: true,
+			}
+			binding := privatev1.RoleBinding_builder{
+				Metadata: privatev1.Metadata_builder{Finalizers: []string{finalizers.Controller}}.Build(),
+				Spec: privatev1.RoleBindingSpec_builder{
+					Role: privatev1.RoleReference_builder{Id: "custom-role"}.Build(), Users: userRefs("user-1"),
+				}.Build(),
+			}.Build()
+			Expect(f.Run(ctx, binding)).To(Succeed())
+			Expect(client.updateReq.GetObject().GetStatus().GetState()).To(Equal(privatev1.RoleBindingState_ROLE_BINDING_STATE_READY))
+			users := client.updateReq.GetObject().GetStatus().GetUsers()
+			Expect(users).To(HaveLen(1))
+			Expect(users[0].GetId()).To(Equal("user-1"))
+		})
+
+		It("removes the finalizer for a database-only role without calling Keycloak", func() {
+			f := &function{
+				logger: logger, roleBindingsClient: &mockRoleBindingsClient{}, maskCalculator: masks.NewCalculator().Build(),
+				idpClient: idp.NewMockClientInterface(ctrl), roleBindingsEnabled: true,
+			}
+			binding := privatev1.RoleBinding_builder{
+				Metadata: privatev1.Metadata_builder{
+					DeletionTimestamp: timestamppb.Now(), Finalizers: []string{finalizers.Controller},
+				}.Build(),
+				Spec: privatev1.RoleBindingSpec_builder{
+					Role: privatev1.RoleReference_builder{Id: "custom-role"}.Build(), Users: userRefs("user-1"),
+				}.Build(),
+				Status: privatev1.RoleBindingStatus_builder{
+					State: privatev1.RoleBindingState_ROLE_BINDING_STATE_READY,
+				}.Build(),
+			}.Build()
+			Expect(f.Run(ctx, binding)).To(Succeed())
+			Expect(hasFinalizer(binding)).To(BeFalse())
+		})
+
+		It("synchronizes seeded persona roles to Keycloak", func() {
+			role := privatev1.Role_builder{
+				Id:       authz.TenantAdminRoleID,
+				Metadata: privatev1.Metadata_builder{Name: "tenant-admin"}.Build(),
+			}.Build()
+
+			rolesClient := &mockRolesClient{
+				getResponse: &privatev1.RolesGetResponse{Object: role},
+			}
+			usersClient := newMockUsersClient("user-1")
+
+			idpClient := idp.NewMockClientInterface(ctrl)
+			idpClient.EXPECT().
+				AssignTenantRolesToUser(ctx, "test-org", "keycloak-user-1", gomock.Eq([]*idp.Role{{
+					Name:       "tenant-admin",
+					ClientRole: false,
+				}})).
+				Return(nil)
+
+			binding := privatev1.RoleBinding_builder{
+				Id:       "rb-seeded",
+				Metadata: privatev1.Metadata_builder{Tenant: "test-org", Finalizers: []string{finalizers.Controller}}.Build(),
+				Spec: privatev1.RoleBindingSpec_builder{
+					Role: privatev1.RoleReference_builder{Id: authz.TenantAdminRoleID}.Build(), Users: userRefs("user-1"),
+				}.Build(),
+				Status: privatev1.RoleBindingStatus_builder{
+					State: privatev1.RoleBindingState_ROLE_BINDING_STATE_PENDING,
+				}.Build(),
+			}.Build()
+
+			f := &function{
+				logger: logger, roleBindingsClient: &mockRoleBindingsClient{}, maskCalculator: masks.NewCalculator().Build(),
+				rolesClient: rolesClient, usersClient: usersClient,
+				idpClient: idpClient, roleBindingsEnabled: true,
+			}
+			Expect(f.Run(ctx, binding)).To(Succeed())
+			Expect(binding.GetStatus().GetState()).To(Equal(privatev1.RoleBindingState_ROLE_BINDING_STATE_READY))
+		})
+
+		It("requeues while the binding user is not yet in Keycloak", func() {
+			role := privatev1.Role_builder{
+				Id:       authz.TenantAdminRoleID,
+				Metadata: privatev1.Metadata_builder{Name: "tenant-admin"}.Build(),
+			}.Build()
+
+			rolesClient := &mockRolesClient{
+				getResponse: &privatev1.RolesGetResponse{Object: role},
+			}
+			usersClient := &mockUsersClient{users: map[string]*privatev1.User{
+				"user-1": privatev1.User_builder{Id: "user-1"}.Build(),
+			}}
+
+			binding := privatev1.RoleBinding_builder{
+				Id:       "rb-waiting",
+				Metadata: privatev1.Metadata_builder{Tenant: "test-org", Finalizers: []string{finalizers.Controller}}.Build(),
+				Spec: privatev1.RoleBindingSpec_builder{
+					Role: privatev1.RoleReference_builder{Id: authz.TenantAdminRoleID}.Build(), Users: userRefs("user-1"),
+				}.Build(),
+				Status: privatev1.RoleBindingStatus_builder{
+					State: privatev1.RoleBindingState_ROLE_BINDING_STATE_PENDING,
+				}.Build(),
+			}.Build()
+
+			f := &function{
+				logger: logger, roleBindingsClient: &mockRoleBindingsClient{}, maskCalculator: masks.NewCalculator().Build(),
+				rolesClient: rolesClient, usersClient: usersClient,
+				idpClient: idp.NewMockClientInterface(ctrl), roleBindingsEnabled: true,
+			}
+			err := f.Run(ctx, binding)
+			Expect(err).To(HaveOccurred())
+			Expect(controllers.IsRequeueable(err)).To(BeTrue())
+			Expect(binding.GetStatus().GetState()).To(Equal(privatev1.RoleBindingState_ROLE_BINDING_STATE_PENDING))
+		})
 	})
 
 	Describe("FunctionBuilder", func() {
@@ -1004,60 +1344,64 @@ var _ = Describe("RoleBinding Reconciler", func() {
 	})
 
 	Describe("delete", func() {
-		It("should remove roles from all users and remove finalizer", func() {
-			role := privatev1.Role_builder{
-				Id:       "role-delete",
-				Metadata: privatev1.Metadata_builder{Name: "custom-role"}.Build(),
-			}.Build()
+		DescribeTable("removes projected roles and clears the finalizer",
+			func(state privatev1.RoleBindingState, desired, synced []*privatev1.UserReference) {
+				role := privatev1.Role_builder{
+					Id:       "role-delete",
+					Metadata: privatev1.Metadata_builder{Name: "custom-role"}.Build(),
+				}.Build()
 
-			rolesClient := &mockRolesClient{
-				getResponse: &privatev1.RolesGetResponse{Object: role},
-			}
+				rolesClient := &mockRolesClient{
+					getResponse: &privatev1.RolesGetResponse{Object: role},
+				}
 
-			usersClient := newMockUsersClient("user-1", "user-2")
+				usersClient := newMockUsersClient("user-1", "user-2")
 
-			idpClient := idp.NewMockClientInterface(ctrl)
-			idpClient.EXPECT().
-				RemoveTenantRolesFromUser(ctx, "test-org", "keycloak-user-1", gomock.Eq([]*idp.Role{{
-					Name:       "custom-role",
-					ClientRole: false,
-				}})).
-				Return(nil)
-			idpClient.EXPECT().
-				RemoveTenantRolesFromUser(ctx, "test-org", "keycloak-user-2", gomock.Eq([]*idp.Role{{
-					Name:       "custom-role",
-					ClientRole: false,
-				}})).
-				Return(nil)
+				idpClient := idp.NewMockClientInterface(ctrl)
+				idpClient.EXPECT().
+					RemoveTenantRolesFromUser(ctx, "test-org", "keycloak-user-1", gomock.Eq([]*idp.Role{{
+						Name:       "custom-role",
+						ClientRole: false,
+					}})).
+					Return(nil)
+				idpClient.EXPECT().
+					RemoveTenantRolesFromUser(ctx, "test-org", "keycloak-user-2", gomock.Eq([]*idp.Role{{
+						Name:       "custom-role",
+						ClientRole: false,
+					}})).
+					Return(nil)
 
-			binding := privatev1.RoleBinding_builder{
-				Id: "rb-delete",
-				Metadata: privatev1.Metadata_builder{
-					Tenant:     "test-org",
-					Finalizers: []string{finalizers.Controller},
-				}.Build(),
-				Spec: privatev1.RoleBindingSpec_builder{
-					Role:  privatev1.RoleReference_builder{Name: "custom-role"}.Build(),
-					Users: []*privatev1.UserReference{privatev1.UserReference_builder{Id: "user-1"}.Build(), privatev1.UserReference_builder{Id: "user-2"}.Build()},
-				}.Build(),
-				Status: privatev1.RoleBindingStatus_builder{
-					State: privatev1.RoleBindingState_ROLE_BINDING_STATE_READY,
-				}.Build(),
-			}.Build()
+				binding := privatev1.RoleBinding_builder{
+					Id: "rb-delete",
+					Metadata: privatev1.Metadata_builder{
+						Tenant:     "test-org",
+						Finalizers: []string{finalizers.Controller},
+					}.Build(),
+					Spec: privatev1.RoleBindingSpec_builder{
+						Role:  privatev1.RoleReference_builder{Name: "custom-role"}.Build(),
+						Users: desired,
+					}.Build(),
+					Status: privatev1.RoleBindingStatus_builder{
+						State: state, Users: synced,
+					}.Build(),
+				}.Build()
 
-			f := &function{
-				logger:      logger,
-				rolesClient: rolesClient,
-				usersClient: usersClient,
-				idpClient:   idpClient,
-			}
-			t := &task{r: f, binding: binding}
+				f := &function{
+					logger:      logger,
+					rolesClient: rolesClient,
+					usersClient: usersClient,
+					idpClient:   idpClient,
+				}
+				t := &task{r: f, binding: binding}
 
-			err := t.delete(ctx)
+				err := t.delete(ctx)
 
-			Expect(err).ToNot(HaveOccurred())
-			Expect(hasFinalizer(binding)).To(BeFalse())
-		})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(hasFinalizer(binding)).To(BeFalse())
+			},
+			Entry("for a ready binding", privatev1.RoleBindingState_ROLE_BINDING_STATE_READY, userRefs("user-1", "user-2"), nil),
+			Entry("for an interrupted legacy update", privatev1.RoleBindingState_ROLE_BINDING_STATE_PENDING, userRefs("unlinked-user"), userRefs("user-1", "user-2")),
+		)
 
 		It("should remove finalizer immediately if state is not READY", func() {
 			binding := privatev1.RoleBinding_builder{

@@ -690,6 +690,23 @@ var _ = Describe("Token source", func() {
 			}
 		})
 
+		It("marks a dropped credentials grant connection as retryable", func() {
+			Expect(os.WriteFile(path, []byte("secret"), 0o600)).To(Succeed())
+			server.RouteToHandler(http.MethodPost, "/token", func(w http.ResponseWriter, _ *http.Request) {
+				conn, _, err := http.NewResponseController(w).Hijack()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(conn.Close()).To(Succeed())
+			})
+			source, err := builder.Build()
+			Expect(err).NotTo(HaveOccurred())
+			// Hijacking the connection requires HTTP/1.
+			protocols := new(http.Protocols)
+			protocols.SetHTTP1(true)
+			source.httpClient.Transport.(*http.Transport).Protocols = protocols
+			_, err = source.Token(ctx)
+			Expect(err).To(MatchError(ErrIssuerUnavailable))
+		})
+
 		It("allowlists failure diagnostics for inline and mounted credentials even with log redaction disabled", func() {
 			const testClientSecret = "a+b/c=="
 			const privateDetail = "provider-private-diagnostic"
@@ -704,14 +721,16 @@ var _ = Describe("Token source", func() {
 				source, err := builder.Build()
 				Expect(err).NotTo(HaveOccurred())
 				for _, tc := range []struct {
-					status int
-					code   string
-					want   string
+					status    int
+					code      string
+					want      string
+					retryable bool
 				}{
-					{http.StatusBadRequest, "invalid_scope", "HTTP 400): invalid_scope"},
-					{http.StatusUnauthorized, "invalid_client", "HTTP 401): invalid_client"},
-					{http.StatusBadRequest, privateDetail, "HTTP 400)"},
-					{http.StatusBadGateway, privateDetail, "HTTP 502)"},
+					{http.StatusBadRequest, "invalid_scope", "HTTP 400): invalid_scope", false},
+					{http.StatusUnauthorized, "invalid_client", "HTTP 401): invalid_client", false},
+					{http.StatusBadRequest, privateDetail, "HTTP 400)", false},
+					{http.StatusTooManyRequests, privateDetail, "HTTP 429)", true},
+					{http.StatusBadGateway, privateDetail, "HTTP 502)", true},
 				} {
 					logs.Reset()
 					server.RouteToHandler(http.MethodPost, "/token", RespondWithJSONEncoded(tc.status, endpointError{
@@ -720,6 +739,11 @@ var _ = Describe("Token source", func() {
 					}, http.Header{"Content-Type": {"application/json"}}))
 					_, err = source.Token(ctx)
 					Expect(err).To(MatchError(ContainSubstring(tc.want)))
+					if tc.retryable {
+						Expect(err).To(MatchError(ErrIssuerUnavailable))
+					} else {
+						Expect(err).NotTo(MatchError(ErrIssuerUnavailable))
+					}
 					Expect(logs.String()).To(ContainSubstring(tc.want))
 					for _, value := range []string{privateDetail, testClientSecret, url.QueryEscape(testClientSecret)} {
 						Expect(err.Error()).NotTo(ContainSubstring(value))

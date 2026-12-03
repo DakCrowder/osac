@@ -35,6 +35,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/osac-project/osac/fulfillment-service/internal/auth"
+	"github.com/osac-project/osac/fulfillment-service/internal/authz"
 	"github.com/osac-project/osac/fulfillment-service/internal/controllers"
 	"github.com/osac-project/osac/fulfillment-service/internal/controllers/defaultnetworking"
 	"github.com/osac-project/osac/fulfillment-service/internal/controllers/finalizers"
@@ -57,6 +58,15 @@ type mockSecretsClient struct {
 	createFunc func(ctx context.Context, req *privatev1.SecretsCreateRequest) (*privatev1.SecretsCreateResponse, error)
 	listFunc   func(ctx context.Context, req *privatev1.SecretsListRequest) (*privatev1.SecretsListResponse, error)
 	deleteFunc func(ctx context.Context, req *privatev1.SecretsDeleteRequest) (*privatev1.SecretsDeleteResponse, error)
+}
+
+type breakGlassRoleBindingsClient struct {
+	privatev1.RoleBindingsClient
+	binding *privatev1.RoleBinding
+}
+
+func (c breakGlassRoleBindingsClient) List(context.Context, *privatev1.RoleBindingsListRequest, ...grpc.CallOption) (*privatev1.RoleBindingsListResponse, error) {
+	return privatev1.RoleBindingsListResponse_builder{Items: []*privatev1.RoleBinding{c.binding}}.Build(), nil
 }
 
 func testBreakGlassSecretsClient() *mockSecretsClient {
@@ -523,6 +533,57 @@ var _ = Describe("IDP Sync", func() {
 		Expect(tenant.GetStatus().GetIdpTenantName()).To(Equal("test-org"))
 		Expect(tenant.GetStatus().GetBreakGlassUserId()).To(Equal("user-123"))
 	})
+
+	DescribeTable("observes break-glass projection before completing tenant onboarding",
+		func(bindingState privatev1.RoleBindingState, tenantState privatev1.TenantState) {
+			const tenantID, userID, keycloakID, bindingID = "test-org", "osac-user-id", "keycloak-id", "binding-id"
+			object := privatev1.Tenant_builder{
+				Id: tenantID,
+				Metadata: privatev1.Metadata_builder{
+					Name: tenantID, Tenant: tenantID, Finalizers: []string{finalizers.TenantLifecycle, finalizers.TenantOnboarding},
+				}.Build(),
+				Status: privatev1.TenantStatus_builder{
+					State: privatev1.TenantState_TENANT_STATE_PENDING, IdpTenantName: tenantID, BreakGlassUserId: keycloakID,
+				}.Build(),
+			}.Build()
+			user := privatev1.User_builder{Id: userID, Status: privatev1.UserStatus_builder{KeycloakUserId: keycloakID}.Build()}.Build()
+			users := NewMockUsersClient(ctrl)
+			users.EXPECT().List(gomock.Any(), gomock.Any()).
+				Return(privatev1.UsersListResponse_builder{Items: []*privatev1.User{user}}.Build(), nil).Times(2)
+			binding := privatev1.RoleBinding_builder{
+				Id: bindingID,
+				Spec: privatev1.RoleBindingSpec_builder{
+					Role:  privatev1.RoleReference_builder{Id: authz.TenantIDPManagerRoleID}.Build(),
+					Users: []*privatev1.UserReference{privatev1.UserReference_builder{Id: userID}.Build()},
+				}.Build(),
+				Status: privatev1.RoleBindingStatus_builder{State: privatev1.RoleBindingState_ROLE_BINDING_STATE_PENDING}.Build(),
+			}.Build()
+			var saved *privatev1.Tenant
+			reconciler.roleBindingsEnabled = true
+			reconciler.usersClient = users
+			reconciler.roleBindingsClient = breakGlassRoleBindingsClient{binding: binding}
+			reconciler.maskCalculator = masks.NewCalculator().Build()
+			reconciler.tenantsClient = finalizerClient{update: func(req *privatev1.TenantsUpdateRequest) (*privatev1.TenantsUpdateResponse, error) {
+				saved = proto.CloneOf(req.GetObject())
+				return privatev1.TenantsUpdateResponse_builder{Object: saved}.Build(), nil
+			}}
+
+			Expect(controllers.IsRequeueable(reconciler.Run(ctx, object))).To(BeTrue())
+			if saved != nil {
+				object = saved
+			}
+			Expect(object.GetStatus().GetState()).To(Equal(privatev1.TenantState_TENANT_STATE_PENDING))
+			binding.GetStatus().SetState(bindingState)
+			Expect(reconciler.Run(ctx, object)).To(Succeed())
+			Expect(saved.GetStatus().GetState()).To(Equal(tenantState))
+			if tenantState == privatev1.TenantState_TENANT_STATE_FAILED {
+				Expect(saved.GetStatus().GetMessage()).To(ContainSubstring(bindingID))
+				Expect(reconciler.Run(ctx, saved)).To(Succeed())
+			}
+		},
+		Entry("synchronizes after the binding becomes ready", privatev1.RoleBindingState_ROLE_BINDING_STATE_READY, privatev1.TenantState_TENANT_STATE_SYNCED),
+		Entry("reports a failed binding and stops retrying", privatev1.RoleBindingState_ROLE_BINDING_STATE_FAILED, privatev1.TenantState_TENANT_STATE_FAILED),
+	)
 
 	It("should pass domains to IDP during initial sync", func() {
 		tenant := privatev1.Tenant_builder{

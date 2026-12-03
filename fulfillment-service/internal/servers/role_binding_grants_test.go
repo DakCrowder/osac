@@ -18,7 +18,9 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	. "github.com/onsi/ginkgo/v2"
@@ -29,6 +31,7 @@ import (
 	"github.com/osac-project/osac/fulfillment-service/internal/collections"
 	"github.com/osac-project/osac/fulfillment-service/internal/database"
 	"github.com/osac-project/osac/fulfillment-service/internal/database/dao"
+	"github.com/osac-project/osac/fulfillment-service/internal/provisioners"
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -103,6 +106,115 @@ var _ = Describe("RoleBinding grant resolution with PostgreSQL", func() {
 		store = dao.GrantStore{}
 		resolver, err = authz.NewResolver(store, permissionCatalog)
 		Expect(err).ToNot(HaveOccurred())
+	})
+
+	It("creates a canonical default RoleBinding for an API user and revokes it independently of the User", func() {
+		users, err := NewPrivateUsersServer().SetLogger(logger).SetAttributionLogic(attribution).
+			SetTenancyLogic(tenancy).SetRoleBindingAuthorizationEnabled(true).Build()
+		Expect(err).ToNot(HaveOccurred())
+		response, err := users.Create(ctx, privatev1.UsersCreateRequest_builder{
+			Object: privatev1.User_builder{
+				Metadata: privatev1.Metadata_builder{Name: "onboarded-user", Tenant: testTenant}.Build(),
+				Spec:     privatev1.UserSpec_builder{Username: "onboarded", Enabled: true}.Build(),
+				Status:   privatev1.UserStatus_builder{KeycloakUserId: "onboarded-id"}.Build(),
+			}.Build(),
+		}.Build())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(response.GetObject().GetId()).ToNot(BeEmpty())
+
+		provisioner, err := provisioners.NewUserProvisioner().SetLogger(logger).SetUsersServer(users).
+			SetRoleBindingAuthorizationEnabled(true).Build()
+		Expect(err).ToNot(HaveOccurred())
+		Expect(provisioner.Provision(ctx, "onboarded", testTenant, jwt.MapClaims{})).To(Succeed())
+		strictResolver, err := authz.NewResolver(dao.GrantStore{RequireLinkedUsers: true}, permissionCatalog)
+		Expect(err).ToNot(HaveOccurred())
+		subject := authz.Subject{Username: "onboarded", IdentityID: "onboarded-id", Tenants: collections.NewSet(testTenant)}
+		grants, err := strictResolver.Resolve(ctx, testTenant, subject)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(grants.Methods).To(ContainElement("osac.public.v1.Projects/List"))
+		Expect(grants.Bindings).To(HaveLen(1))
+		Expect(grants.Bindings[0].DefaultBinding).To(BeTrue())
+		Expect(grants.Bindings[0].RoleName).To(Equal("tenant-user"))
+
+		_, err = bindingsServer.Delete(ctx, privatev1.RoleBindingsDeleteRequest_builder{Id: grants.Bindings[0].BindingID}.Build())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(provisioner.Provision(ctx, subject.Username, testTenant, jwt.MapClaims{})).To(Succeed())
+		grants, err = strictResolver.Resolve(ctx, testTenant, subject)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(grants.Methods).To(BeEmpty())
+	})
+
+	It("resolves the provider RoleBinding for the enabled system identity", func() {
+		users, err := NewPrivateUsersServer().SetLogger(logger).SetAttributionLogic(attribution).
+			SetTenancyLogic(tenancy).SetRoleBindingAuthorizationEnabled(true).Build()
+		Expect(err).ToNot(HaveOccurred())
+		user, err := users.Create(ctx, privatev1.UsersCreateRequest_builder{
+			Object: privatev1.User_builder{
+				Metadata: privatev1.Metadata_builder{Name: "provider-user", Tenant: auth.SystemTenant}.Build(),
+				Spec:     privatev1.UserSpec_builder{Username: "provider", Enabled: true}.Build(),
+				Status:   privatev1.UserStatus_builder{KeycloakUserId: "provider-id"}.Build(),
+			}.Build(),
+		}.Build())
+		Expect(err).ToNot(HaveOccurred())
+		_, err = bindingsServer.Create(ctx, privatev1.RoleBindingsCreateRequest_builder{
+			Object: privatev1.RoleBinding_builder{
+				Metadata: privatev1.Metadata_builder{Name: "provider-binding", Tenant: auth.SystemTenant}.Build(),
+				Spec: privatev1.RoleBindingSpec_builder{
+					Role:  privatev1.RoleReference_builder{Id: authz.ProviderAdminRoleID, Tenant: auth.SharedTenant}.Build(),
+					Users: []*privatev1.UserReference{privatev1.UserReference_builder{Id: user.GetObject().GetId()}.Build()},
+				}.Build(),
+			}.Build(),
+		}.Build())
+		Expect(err).ToNot(HaveOccurred())
+
+		strictResolver, err := authz.NewResolver(dao.GrantStore{RequireLinkedUsers: true}, permissionCatalog)
+		Expect(err).ToNot(HaveOccurred())
+		subject := authz.Subject{Username: "provider", IdentityID: "provider-id", Tenants: auth.SystemTenants}
+		grants, err := strictResolver.Resolve(ctx, auth.SystemTenant, subject)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(grants.Methods).To(ContainElement(privatev1.Tenants_List_FullMethodName[1:]))
+		for _, id := range []string{"", "other-keycloak-id"} {
+			subject.IdentityID = id
+			grants, err := strictResolver.Resolve(ctx, auth.SystemTenant, subject)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(grants.Methods).To(BeEmpty())
+		}
+	})
+
+	It("rolls back the User when its configured default Role cannot be bound", func() {
+		users, err := NewPrivateUsersServer().SetLogger(logger).SetAttributionLogic(attribution).
+			SetTenancyLogic(tenancy).SetRoleBindingAuthorizationEnabled(true).Build()
+		Expect(err).ToNot(HaveOccurred())
+		tx, err := database.TxFromContext(ctx)
+		Expect(err).ToNot(HaveOccurred())
+		err = tx.Savepoint(ctx, func(saveCtx context.Context) error {
+			saveTx, err := database.TxFromContext(saveCtx)
+			if err != nil {
+				return err
+			}
+			_, err = saveTx.Exec(saveCtx, `
+				update tenants set data = jsonb_set(data, '{spec}',
+					coalesce(nullif(data->'spec', 'null'::jsonb), '{}'::jsonb)
+					|| '{"default_role":{"id":"missing-role"}}'::jsonb)
+				where id = $1
+			`, testTenant)
+			if err != nil {
+				return err
+			}
+			_, err = users.Create(saveCtx, privatev1.UsersCreateRequest_builder{
+				Object: privatev1.User_builder{
+					Metadata: privatev1.Metadata_builder{Name: "failed-onboarding", Tenant: testTenant}.Build(),
+					Spec:     privatev1.UserSpec_builder{Username: "failed-onboarding", Enabled: true}.Build(),
+				}.Build(),
+			}.Build())
+			return err
+		})
+		Expect(status.Code(err)).To(Equal(codes.FailedPrecondition))
+		response, err := users.List(ctx, privatev1.UsersListRequest_builder{
+			Filter: new("this.spec.username == 'failed-onboarding'"),
+		}.Build())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(response.GetItems()).To(BeEmpty())
 	})
 
 	// roleSeed describes a Role row persisted directly through the DAO. Unset fields
@@ -216,6 +328,108 @@ var _ = Describe("RoleBinding grant resolution with PostgreSQL", func() {
 		Expect(err).ToNot(HaveOccurred())
 		return response.GetObject()
 	}
+
+	Describe("RoleBinding user provisioning", func() {
+		var users *PrivateUsersServer
+		var provisioner *provisioners.UserProvisioner
+
+		BeforeEach(func() {
+			var err error
+			users, err = NewPrivateUsersServer().SetLogger(logger).SetAttributionLogic(attribution).
+				SetTenancyLogic(tenancy).SetRoleBindingAuthorizationEnabled(true).Build()
+			Expect(err).ToNot(HaveOccurred())
+			provisioner, err = provisioners.NewUserProvisioner().SetLogger(logger).SetUsersServer(users).
+				SetRoleBindingAuthorizationEnabled(true).Build()
+			Expect(err).ToNot(HaveOccurred())
+		})
+
+		It("retries after user deletion and then creates a replacement User and grant", func() {
+			const username = "returning-user"
+			user := createUser(userSeed{name: username, username: username, finalizers: []string{heldFinalizer}})
+			_, err := users.Delete(ctx, privatev1.UsersDeleteRequest_builder{Id: user.GetId()}.Build())
+			Expect(err).ToNot(HaveOccurred())
+
+			claims := jwt.MapClaims{"sub": "returning-user-id"}
+			Expect(status.Code(provisioner.Provision(ctx, username, testTenant, claims))).To(Equal(codes.Unavailable))
+			deleted, err := users.Get(ctx, privatev1.UsersGetRequest_builder{Id: user.GetId()}.Build())
+			Expect(err).ToNot(HaveOccurred())
+			Expect(deleted.GetObject().GetMetadata().HasDeletionTimestamp()).To(BeTrue())
+			deleted.GetObject().GetMetadata().SetFinalizers(nil)
+			_, err = users.Update(ctx, privatev1.UsersUpdateRequest_builder{
+				Object: deleted.GetObject(), UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"metadata.finalizers"}}, Lock: true,
+			}.Build())
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(provisioner.Provision(ctx, username, testTenant, claims)).To(Succeed())
+			grants, err := resolver.Resolve(ctx, testTenant, authz.Subject{Username: username, Tenants: collections.NewSet(testTenant)})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(grants.Bindings).To(HaveLen(1))
+			Expect(grants.Bindings[0].DefaultBinding).To(BeTrue())
+		})
+
+		It("reports a sanitized-name conflict with a different user", func() {
+			createUser(userSeed{name: "collision", username: "collision"})
+			Expect(status.Code(provisioner.Provision(ctx, "Collision", testTenant, jwt.MapClaims{}))).To(Equal(codes.AlreadyExists))
+		})
+
+		It("accepts a concurrent first login after the winning User and grant commit", func(specCtx SpecContext) {
+			const username = "concurrent-onboarding"
+			Expect(suiteTx.End(ctx)).To(Succeed())
+			suiteTx = nil
+			callCtx, cancel := context.WithTimeout(auth.ContextWithSubject(specCtx, &auth.Subject{User: "test-user"}), 10*time.Second)
+			DeferCleanup(cancel)
+			winner, err := tm.Begin(callCtx)
+			Expect(err).ToNot(HaveOccurred())
+			DeferCleanup(func() {
+				if winner != nil {
+					Expect(winner.End(context.Background())).To(Succeed())
+				}
+			})
+			claims := jwt.MapClaims{"sub": "concurrent-onboarding-id"}
+			Expect(provisioner.Provision(database.TxIntoContext(callCtx, winner), username, testTenant, claims)).To(Succeed())
+
+			loser, err := tm.Begin(callCtx)
+			Expect(err).ToNot(HaveOccurred())
+			loserCtx := database.TxIntoContext(callCtx, loser)
+			var pid int
+			Expect(loser.QueryRow(loserCtx, `select pg_backend_pid()`).Scan(&pid)).To(Succeed())
+			done := make(chan error, 1)
+			go func() {
+				defer close(done)
+				err := provisioner.Provision(loserCtx, username, testTenant, claims)
+				loser.ReportError(&err)
+				endErr := loser.End(context.Background())
+				if err != nil {
+					done <- err
+					return
+				}
+				done <- endErr
+			}()
+			DeferCleanup(func() {
+				cancel()
+				Eventually(done).WithTimeout(3 * time.Second).Should(BeClosed())
+			})
+
+			Eventually(func() (bool, error) {
+				var waiting bool
+				err := testPool.QueryRow(callCtx, `select exists(select 1 from pg_locks
+					where pid = $1 and locktype = 'advisory' and not granted)`, pid).Scan(&waiting)
+				return waiting, err
+			}).WithTimeout(3 * time.Second).Should(BeTrue())
+			Expect(winner.End(callCtx)).To(Succeed())
+			winner = nil
+			Eventually(done).WithTimeout(3 * time.Second).Should(Receive(Succeed()))
+
+			var usersCount, bindingsCount int
+			Expect(testPool.QueryRow(callCtx, `select count(*) from users where tenant = $1 and name = $2`, testTenant, username).
+				Scan(&usersCount)).To(Succeed())
+			Expect(testPool.QueryRow(callCtx, `select count(*) from role_bindings b join users u on b.name = $1 || u.id
+				where b.tenant = $2 and u.tenant = $2 and u.name = $3`, authz.DefaultBindingPrefix, testTenant, username).
+				Scan(&bindingsCount)).To(Succeed())
+			Expect(usersCount).To(Equal(1))
+			Expect(bindingsCount).To(Equal(1))
+		})
+	})
 
 	// createProject persists a Project row in the test tenant.
 	createProject := func(name string) {
@@ -666,7 +880,7 @@ var _ = Describe("RoleBinding grant resolution with PostgreSQL", func() {
 			createBinding(bindingSeed{name: "foreign-held-binding", tenant: auth.SharedTenant})
 
 			var grants []authz.BindingGrant
-			for grant, err := range store.ListUserGrants(ctx, testTenant, "held-alice") {
+			for grant, err := range store.ListUserGrants(ctx, []string{testTenant}, "held-alice", "") {
 				Expect(err).ToNot(HaveOccurred())
 				grants = append(grants, grant)
 			}

@@ -260,6 +260,30 @@ var _ = Describe("Client conflict handling", func() {
 		)
 	})
 
+	DescribeTable("classifies Keycloak role-removal failures",
+		func(responseBody string, expectedCode codes.Code) {
+			mux.HandleFunc("GET /admin/realms/osac/roles/tenant-admin", func(w http.ResponseWriter, _ *http.Request) {
+				defer GinkgoRecover()
+				w.Header().Set("Content-Type", "application/json")
+				Expect(json.NewEncoder(w).Encode(keycloakRole{ID: "role-1", Name: "tenant-admin"})).To(Succeed())
+			})
+			mux.HandleFunc("DELETE /admin/realms/osac/users/user-1/role-mappings/realm", func(w http.ResponseWriter, _ *http.Request) {
+				defer GinkgoRecover()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, err := w.Write([]byte(responseBody))
+				Expect(err).To(Succeed())
+			})
+
+			err := client.RemoveTenantRolesFromUser(ctx, "test-org", "user-1", []*Role{{Name: "tenant-admin"}})
+			Expect(err).To(HaveOccurred())
+			Expect(status.Code(err)).To(Equal(expectedCode))
+		},
+		Entry("confirmed missing user", `{"error":"User not found"}`, codes.NotFound),
+		Entry("missing role", `{"error":"Role not found"}`, codes.Unknown),
+		Entry("generic route 404", `{"error":"HTTP 404 Not Found"}`, codes.Unknown),
+	)
+
 	Describe("CreateTenant end-to-end race simulation", func() {
 		It("succeeds when all IdP resources already exist from a concurrent create", func() {
 			// Simulate the race: another goroutine already created the org, user,
