@@ -350,6 +350,22 @@ if ! grep -Fq 'fulfillment_token="$(get_fulfillment_access_token)"' <<<"$provisi
   echo "dev-full tenant provisioning must pass its Keycloak token to grpcurl through the temporary Secret" >&2
   exit 1
 fi
+tenant_hook=$(helm template test charts/osac-devstack --namespace osac \
+  "${profile_values[@]}" --show-only templates/hooks/provision-tenant.yaml)
+tenant_upgrade_hook=$(helm template test charts/osac-devstack --namespace osac \
+  "${profile_values[@]}" --is-upgrade --show-only templates/hooks/provision-tenant.yaml)
+for marker in 'name: TENANT_ADMIN_USERNAME' 'value: "tenant1_admin"' \
+  'name: fulfillment-seed-administrator' 'name: install-grpcurl'; do
+  if ! grep -Fq "${marker}" <<<"${tenant_hook}" || grep -Fq "${marker}" <<<"${tenant_upgrade_hook}"; then
+    echo "dev-full must wire administrator bootstrap only on initial install (${marker})" >&2
+    exit 1
+  fi
+done
+if ! grep -Fq 'name: fulfillment-bootstrap-provider-admin' <<<"${osac_render}" \
+  || ! grep -Fq 'name: fulfillment-seed-administrator' <<<"${osac_render}"; then
+  echo "dev-full must install the provider bootstrap hook and shared administrator seeder" >&2
+  exit 1
+fi
 if grep -Fq 'kubectl get clusteruserdefinednetwork' <<<"$provision_tenant_script" \
   || grep -Fq 'get subnets' <<<"$provision_tenant_script" \
   || grep -Fq 'kubectl create namespace' <<<"$provision_tenant_script"; then

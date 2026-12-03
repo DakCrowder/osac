@@ -35,6 +35,8 @@ def render(
     custom_auth_credentials: bool = False,
     openshift: bool = False,
     server_address: str | None = None,
+    bootstrap_username: str | None = None,
+    upgrade: bool = False,
 ) -> list[str]:
     cmd = [
         "helm",
@@ -75,6 +77,10 @@ def render(
         cmd.extend(("--api-versions", "security.openshift.io/v1"))
     if server_address is not None:
         cmd.extend(("--set", f"operator.fulfillment.serverAddress={server_address}"))
+    if bootstrap_username is not None:
+        cmd.extend(("--set-string", f"service.auth.bootstrapProviderAdminUsername={bootstrap_username}"))
+    if upgrade:
+        cmd.append("--is-upgrade")
     manifest = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
     return [doc for doc in manifest.split("\n---\n") if doc.strip()]
 
@@ -323,6 +329,9 @@ def check_profile_emergency_service_accounts() -> None:
         accounts = set(match.group(1).split(","))
         assert "admin" in accounts, profile
         assert accounts == expected_accounts, profile
+        bootstrap = select(docs, "osac/templates/hooks/bootstrap-provider-admin.yaml",
+                           "fulfillment-bootstrap-provider-admin")
+        assert 'name: OSAC_BOOTSTRAP_USERNAME\n          value: "admin"' in bootstrap, profile
 
 
 def check_operator_fulfillment_can_be_disabled() -> None:
@@ -360,6 +369,32 @@ def check_infra_ca_bundle_targets() -> None:
     assert "CSI_NAMESPACE" not in template
 
 
+def check_provider_admin_bootstrap() -> None:
+    name = "fulfillment-bootstrap-provider-admin"
+    source = "osac/templates/hooks/bootstrap-provider-admin.yaml"
+    assert all(f"# Source: {source}" not in doc for doc in render())
+    assert all(f"# Source: {source}" not in doc for doc in render(bootstrap_username="existing-admin", upgrade=True))
+    kind_job = select(render(bootstrap_username="existing-admin"), source, name)
+    check_kind_non_root_identity(kind_job, name)
+    openshift_job = select(render(bootstrap_username="existing-admin", openshift=True), source, name)
+    check_openshift_restricted_scc(openshift_job, name)
+    for job in (kind_job, openshift_job):
+        for marker in (
+            '"helm.sh/hook": post-install',
+            "automountServiceAccountToken: false",
+            'name: OSAC_BOOTSTRAP_USERNAME\n          value: "existing-admin"',
+            "name: fulfillment-seed-administrator",
+            "secretName: \"fulfillment-controller-credentials\"",
+            "mountPath: /etc/ca-bundle",
+            'OSAC_BOOTSTRAP_TOKEN="$(get_fulfillment_access_token)"',
+        ):
+            assert marker in job, marker
+        init = job.split("- name: install-grpcurl", 1)[1].split("- name: wait-for-fulfillment", 1)[0]
+        for marker in ("allowPrivilegeEscalation: false", "readOnlyRootFilesystem: true", 'drop: ["ALL"]'):
+            assert marker in init, marker
+        check_main_container_tls(job, name)
+
+
 if __name__ == "__main__":
     check(False)
     check(True)
@@ -370,4 +405,5 @@ if __name__ == "__main__":
     check_trust_gate(False)
     check_trust_gate(True)
     check_infra_ca_bundle_targets()
+    check_provider_admin_bootstrap()
     print("Fulfillment trust production render checks passed.")

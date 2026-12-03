@@ -1012,6 +1012,11 @@
               "items": {
                 "type": "string"
               }
+            },
+            "bootstrapProviderAdminUsername": {
+              "type": "string",
+              "default": "",
+              "description": "Existing Cloud Provider Admin in the OSAC Keycloak realm whose RoleBinding is seeded on a fresh install. Leave empty to skip."
             }
           },
           "additionalProperties": false

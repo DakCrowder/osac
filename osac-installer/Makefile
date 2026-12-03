@@ -1520,8 +1520,9 @@ evpn-render-test: helm-infra-deps ## Check EVPN host networking renders
 	uv run --project .. python scripts/test-evpn-render.py
 
 .PHONY: fulfillment-auth-test
-fulfillment-auth-test: ## Check Fulfillment service-account token exchange behavior
+fulfillment-auth-test: ## Check Fulfillment token exchange and administrator seeding
 	./scripts/test-fulfillment-auth.sh
+	python3 scripts/test-seed-administrator.py
 
 .PHONY: dev-full-render-test
 dev-full-render-test: helm-deps helm-infra-deps ## Check dev-full TLS and Helm post-rendering

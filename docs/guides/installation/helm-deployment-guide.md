@@ -28,6 +28,7 @@ permissions, before installing the platform chart.
   - [Phase 1a: install prerequisite Operators](#phase-1a-install-prerequisite-operators)
   - [Phase 1b: install shared infrastructure](#phase-1b-install-shared-infrastructure)
   - [Phase 2: install the OSAC platform](#phase-2-install-the-osac-platform)
+  - [Bootstrap the provider administrator](#bootstrap-the-provider-administrator)
 - [Phase-1 Parameters](#phase-1-parameters)
 - [EVPN host networking (VMaaS)](#evpn-host-networking-vmaas)
 - [Separate VMaaS workload cluster](#separate-vmaas-workload-cluster)
@@ -612,6 +613,31 @@ resource. Helm 3 does not support `--force-conflicts`.
 `my-values.yaml` contains per-service configuration, its full parameter
 reference, and verification steps; see the
 [customer install guide](https://github.com/osac-project/osac/blob/main/docs/guides/installation/customer-install-guide.md).
+
+### Bootstrap the provider administrator
+
+For a fresh installation, choose an enabled user in the OSAC Keycloak realm who
+already has provider administrator access through the `admins` group or the
+`cloud-provider-admin` realm role. Add this setting to the Phase 2 values file,
+`my-values.yaml`.
+
+```yaml
+service:
+  auth:
+    bootstrapProviderAdminUsername: "<keycloak-username>"
+```
+
+The post-install hook uses the existing Fulfillment installer client
+credential. It verifies the user's current grant, creates or reuses the OSAC
+User and Cloud Provider Admin RoleBinding in the `system` tenant, and waits
+for the binding to synchronize. The reconciler projects the binding's role to
+Keycloak, where the existing grant and the projected role can both authorize
+the user. Leave the setting empty to skip seeding. Dev and CI profiles seed
+the bundled `admin` fixture.
+
+With externally managed Keycloak, the client configured in
+`service.auth.controllerCredentials` needs to read users and their group and
+realm-role mappings in the OSAC realm.
 
 ## Phase-1 Parameters
 

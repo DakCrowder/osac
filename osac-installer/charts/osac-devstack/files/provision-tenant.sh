@@ -22,6 +22,7 @@
 #   3. Add the dev users (default tenant1_user, tenant1_admin) as organization
 #      members so their tokens carry the organization claim and they can log in to
 #      the UI and manage resources in the tenant.
+#   4. Seed the existing dev tenant administrator's RoleBinding on initial install.
 #
 # Requires KUBECONFIG to point at the kind cluster (set by the Makefile).
 #
@@ -225,6 +226,8 @@ if [[ -z "${org_id}" ]]; then
 fi
 
 # Add each dev user as an organization member (idempotent).
+tenant_admin="${TENANT_ADMIN_USERNAME:-}"
+tenant_admin_id=""
 IFS=',' read -ra users <<< "${TENANT_USERS}"
 for u in "${users[@]}"; do
   u="${u// /}"
@@ -237,11 +240,30 @@ for u in "${users[@]}"; do
   fi
   code=$("${KCURL[@]}" -o /dev/null -w "%{http_code}" \
     -X POST "${KC}/admin/realms/${KC_REALM}/organizations/${org_id}/members" -d "\"${uid}\"")
+  if [[ "${u}" == "${tenant_admin}" && ( "${code}" == 201 || "${code}" == 409 ) ]]; then
+    tenant_admin_id="${uid}"
+  fi
   case "${code}" in
     201) log "    member added: ${u}" ;;
     409) log "    member already present: ${u}" ;;
     *)   warn "    adding member '${u}' returned HTTP ${code}" ;;
   esac
 done
+
+if [[ -n "${tenant_admin}" ]]; then
+  if [[ -z "${tenant_admin_id}" ]]; then
+    warn "    configured tenant administrator '${tenant_admin}' must be in TENANT_USERS and belong to the organization"
+    exit 1
+  fi
+  bootstrap_token="$(get_fulfillment_access_token)"
+  OSAC_BOOTSTRAP_TOKEN="${bootstrap_token}" \
+    OSAC_BOOTSTRAP_USERNAME="${tenant_admin}" \
+    OSAC_BOOTSTRAP_MEMBER_ID="${tenant_admin_id}" \
+    OSAC_BOOTSTRAP_TENANT="${TENANT}" \
+    OSAC_BOOTSTRAP_BINDING_NAME=dev-tenant-admin \
+    OSAC_BOOTSTRAP_ROLE_ID=019dd9f6-36cd-78bf-9fa2-1be4464108b0 \
+    OSAC_BOOTSTRAP_ROLE_NAME=tenant-admin \
+    python3 /opt/osac-bootstrap/seed-administrator.py
+fi
 
 log "Tenant '${TENANT}' ready — log in as one of: ${TENANT_USERS} (password: keycloak default-user-password)"
