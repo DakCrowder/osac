@@ -23,6 +23,12 @@ spec:
       serviceAccountName: {{ include "osac-devstack.serviceAccountName" . }}
       restartPolicy: OnFailure
       initContainers:
+      - name: install-grpcurl
+        image: docker.io/fullstorydev/grpcurl:v1.9.3-alpine
+        command: ["/bin/sh", "-ec", "cp -L /bin/grpcurl /opt/osac-bootstrap-bin/grpcurl"]
+        volumeMounts:
+        - name: bootstrap-bin
+          mountPath: /opt/osac-bootstrap-bin
       - name: wait-keycloak
         image: {{ .Values.cliImage }}
         command: ["/bin/bash", "-c"]
@@ -54,6 +60,8 @@ spec:
           value: {{ .Values.tenant.name | quote }}
         - name: TENANT_USERS
           value: {{ .Values.tenant.users | quote }}
+        - name: TENANT_ADMIN_USERNAME
+          value: {{ .Values.tenant.adminUsername | quote }}
         - name: KC_NS
           value: {{ .Values.tenant.keycloak.namespace | quote }}
         - name: KC_REALM
@@ -64,6 +72,12 @@ spec:
           value: /etc/ca-bundle/bundle.pem
         {{- include "osac-devstack.fulfillmentAuthEnv" . | nindent 8 }}
         volumeMounts:
+        - name: bootstrap-bin
+          mountPath: /opt/osac-bootstrap-bin
+          readOnly: true
+        - name: seed-administrator
+          mountPath: /opt/osac-bootstrap
+          readOnly: true
         - name: scripts
           mountPath: /scripts
         - name: ca-bundle
@@ -71,6 +85,11 @@ spec:
           readOnly: true
         {{- include "osac-devstack.fulfillmentAuthVolumeMount" . | nindent 8 }}
       volumes:
+      - name: bootstrap-bin
+        emptyDir: {}
+      - name: seed-administrator
+        configMap:
+          name: fulfillment-seed-administrator
       - name: scripts
         configMap:
           name: {{ include "osac-devstack.fullname" . }}-scripts

@@ -168,23 +168,8 @@ func computeInstanceSSHKeyProjectAdminConn(ctx context.Context) *grpc.ClientConn
 	_, err := publicv1.NewSecretsClient(bootstrapConn).List(ctx, publicv1.SecretsListRequest_builder{}.Build())
 	Expect(err).NotTo(HaveOccurred())
 
-	users := privatev1.NewUsersClient(tool.InternalView().AdminConn())
-	filter := "this.metadata.name == '" + sshKeyProjectOwnerUsername + "' && this.metadata.tenant == '" + usersGroup + "'"
-	response, err := users.List(ctx, privatev1.UsersListRequest_builder{Filter: &filter}.Build())
-	Expect(err).NotTo(HaveOccurred())
-	Expect(response.GetItems()).To(HaveLen(1))
-	userID := response.GetItems()[0].GetId()
-	var keycloakUserID string
-	Eventually(func(g Gomega) {
-		userResponse, getErr := users.Get(ctx, privatev1.UsersGetRequest_builder{Id: userID}.Build())
-		g.Expect(getErr).NotTo(HaveOccurred())
-		keycloakUserID = userResponse.GetObject().GetStatus().GetKeycloakUserId()
-		g.Expect(keycloakUserID).NotTo(BeEmpty())
-	}, 2*time.Minute, time.Second).Should(Succeed())
-	role := getOrCreateKeycloakTenantAdminRole(ctx)
-	assignKeycloakRealmRole(ctx, keycloakUserID, role)
+	grantFixtureTenantAdmin(ctx, usersGroup, fixtureUserID(ctx, usersGroup, sshKeyProjectOwnerUsername))
 
-	// Mint a fresh token after the realm role is assigned.
 	return computeInstanceSSHKeyProjectUserConn(ctx, sshKeyProjectOwnerUsername)
 }
 

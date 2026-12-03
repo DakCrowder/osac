@@ -619,7 +619,7 @@ func catalogItemParameterPolicies() map[string]*publicv1.TemplateParameterPolicy
 }
 
 // Keycloak break-glass administration does not imply OSAC tenant-admin permissions.
-// Grant that realm role before logging in so the public API exercises genuine tenant scope.
+// Grant an explicit binding before logging in to exercise tenant administrator scope.
 func createCatalogItemTenantAdminFixture(ctx context.Context) (string, *grpc.ClientConn) {
 	identity := createCatalogItemTenantAdminIdentityFixture(ctx)
 	return identity.TenantID, identity.Conn
@@ -642,11 +642,7 @@ func createCatalogItemTenantAdminIdentityFixture(ctx context.Context) metadataTe
 	_, err = tenants.Signal(ctx, privatev1.TenantsSignalRequest_builder{Id: id}.Build())
 	Expect(err).NotTo(HaveOccurred())
 	waitForTenantSynced(ctx, tenants, id)
-	tenant, err := tenants.Get(ctx, privatev1.TenantsGetRequest_builder{Id: id}.Build())
-	Expect(err).NotTo(HaveOccurred())
-
-	role := getOrCreateKeycloakTenantAdminRole(ctx)
-	assignKeycloakRealmRole(ctx, tenant.GetObject().GetStatus().GetBreakGlassUserId(), role)
+	grantFixtureTenantAdmin(ctx, name, fixtureUserID(ctx, name, name+"-osac-break-glass"))
 
 	_, token := loginAsBreakGlass(ctx, tenants, name, id)
 	publicConn, err := tool.makeGrpcConn(externalServiceAddr, token)

@@ -37,11 +37,14 @@ import (
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
 	grpcstatus "google.golang.org/grpc/status"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"k8s.io/klog/v2"
 	crlog "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/osac-project/osac/fulfillment-service/internal/auth"
 	"github.com/osac-project/osac/fulfillment-service/internal/auth/jwe"
+	"github.com/osac-project/osac/fulfillment-service/internal/authz"
+	"github.com/osac-project/osac/fulfillment-service/internal/authz/catalog"
 	"github.com/osac-project/osac/fulfillment-service/internal/console"
 	"github.com/osac-project/osac/fulfillment-service/internal/database"
 	"github.com/osac-project/osac/fulfillment-service/internal/database/dao"
@@ -73,6 +76,9 @@ type userIDResolver struct {
 
 func (r *userIDResolver) GetID(ctx context.Context, username string) (string, error) {
 	filter := fmt.Sprintf("this.spec.username==%q", username)
+	if subject := auth.RoleBindingSubject(ctx); subject != nil && subject.Tenants.Contains(subject.Tenant) {
+		filter += fmt.Sprintf(" && this.metadata.tenant==%q", subject.Tenant)
+	}
 	listResponse, err := r.usersDAO.List().
 		SetFilter(filter).
 		SetLimit(1).
@@ -526,7 +532,7 @@ func (c *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:
 	}
 
 	// Create the authorization evaluator:
-	evaluator, err := auth.NewEvaluator().
+	legacyEvaluator, err := auth.NewEvaluator().
 		AddEmergencyServiceAccounts(c.args.emergencyServiceAccounts).
 		SetManagedServiceAccountResolver(serviceaccounts.ResolveAuthorization).
 		SetAAPSecretReaderIssuer(aapSecretReaderIssuer).
@@ -534,9 +540,21 @@ func (c *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:
 	if err != nil {
 		return fmt.Errorf("failed to create authorization evaluator: %w", err)
 	}
+	permissionCatalog, err := catalog.Build(protoregistry.GlobalFiles)
+	if err != nil {
+		return fmt.Errorf("failed to create permission catalog: %w", err)
+	}
+	if len(c.args.trustedTokenIssuers) == 0 {
+		return fmt.Errorf("RoleBinding authorization requires the Keycloak token issuer")
+	}
+	resolver, err := authz.NewResolver(dao.GrantStore{RequireLinkedUsers: true}, permissionCatalog)
+	if err != nil {
+		return fmt.Errorf("failed to create RoleBinding grant resolver: %w", err)
+	}
+	evaluator := auth.NewRoleBindingEvaluator(legacyEvaluator, resolver, c.args.trustedTokenIssuers[0])
 
 	// Prepare the authorization interceptor:
-	c.logger.InfoContext(ctx, "Creating Rego authorization interceptor")
+	c.logger.InfoContext(ctx, "Creating authorization interceptor")
 	authzInterceptor, err := auth.NewGrpcAuthzInterceptor().
 		SetLogger(c.logger).
 		AddAnonymousMethodRegex(anonymousMethodsRegex).
@@ -564,6 +582,7 @@ func (c *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:
 		SetAttributionLogic(privateAttributionLogic).
 		SetTenancyLogic(tenancyLogic).
 		SetMetricsRegisterer(metricsRegisterer).
+		SetRoleBindingAuthorizationEnabled(true).
 		Build()
 	if err != nil {
 		return fmt.Errorf("failed to create private users server: %w", err)
@@ -574,6 +593,7 @@ func (c *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:
 	userProvisioner, err := provisioners.NewUserProvisioner().
 		SetLogger(c.logger).
 		SetUsersServer(privateUsersServer).
+		SetRoleBindingAuthorizationEnabled(true).
 		Build()
 	if err != nil {
 		return fmt.Errorf("failed to create user provisioner: %w", err)
@@ -583,6 +603,7 @@ func (c *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:
 	jitProvisioningInterceptor, err := auth.NewGrpcJitProvisioningInterceptor().
 		SetLogger(c.logger).
 		SetProvisioner(userProvisioner).
+		SetRoleBindingEvaluator(evaluator).
 		Build()
 	if err != nil {
 		return fmt.Errorf("failed to create JIT provisioning interceptor: %w", err)
@@ -693,8 +714,8 @@ func (c *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:
 			validationInterceptor.UnaryServer,
 			txInterceptor.UnaryServer,
 			authnInterceptor.UnaryServer,
-			authzInterceptor.UnaryServer,
 			jitProvisioningInterceptor.UnaryServer,
+			authzInterceptor.UnaryServer,
 			billingAvailabilityInterceptor,
 			referenceValidator.UnaryServer,
 		),
@@ -703,9 +724,10 @@ func (c *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:
 			metricsInterceptor.StreamServer,
 			loggingInterceptor.StreamServer,
 			validationInterceptor.StreamServer,
+			txInterceptor.StreamServer,
 			authnInterceptor.StreamServer,
-			authzInterceptor.StreamServer,
 			jitProvisioningInterceptor.StreamServer,
+			authzInterceptor.StreamServer,
 			referenceValidator.StreamServer,
 		),
 	)
@@ -836,6 +858,8 @@ func (c *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:
 		SecretStore:              secretStore,
 		TierResolver:             tierResolver,
 		PrivateUsersServer:       privateUsersServer,
+		PermissionCatalog:        permissionCatalog,
+		RoleBindingsEnabled:      true,
 		Services:                 c.args.services,
 		NetworkingSettings:       networkingSettings,
 		QuotaDefaultLimitScanner: quotaDefaultLimitScanner,

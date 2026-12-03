@@ -225,23 +225,41 @@ if [[ -z "${org_id}" ]]; then
 fi
 
 # Add each dev user as an organization member (idempotent).
+tenant_admin="${TENANT_ADMIN_USERNAME:?set the dev tenant admin username}"
 IFS=',' read -ra users <<< "${TENANT_USERS}"
-for u in "${users[@]}"; do
+admin_added=false
+for u in "${tenant_admin}" "${users[@]}"; do
   u="${u// /}"
   [[ -z "${u}" ]] && continue
+  [[ "${u}" == "${tenant_admin}" && "${admin_added}" == true ]] && continue
   uid=$("${KCURL[@]}" "${KC}/admin/realms/${KC_REALM}/users?username=${u}&exact=true" \
     | python3 -c "import json,sys; d=json.load(sys.stdin); print(d[0]['id'] if d else '')" 2>/dev/null || true)
   if [[ -z "${uid}" ]]; then
-    warn "    user '${u}' not found — skipping"
+    warn "    user '${u}' not found"
+    [[ "${u}" == "${tenant_admin}" ]] && exit 1
     continue
   fi
   code=$("${KCURL[@]}" -o /dev/null -w "%{http_code}" \
     -X POST "${KC}/admin/realms/${KC_REALM}/organizations/${org_id}/members" -d "\"${uid}\"")
   case "${code}" in
-    201) log "    member added: ${u}" ;;
-    409) log "    member already present: ${u}" ;;
-    *)   warn "    adding member '${u}' returned HTTP ${code}" ;;
+    201|409)
+      log "    organization member: ${u}"
+      if [[ "${u}" == "${tenant_admin}" ]]; then
+        admin_added=true
+      fi
+      ;;
+    *)
+      warn "    adding member '${u}' returned HTTP ${code}"
+      [[ "${u}" == "${tenant_admin}" ]] && exit 1
+      ;;
   esac
 done
+
+OSAC_BOOTSTRAP_TOKEN="$(get_fulfillment_access_token)" \
+  OSAC_BOOTSTRAP_USERNAME="${tenant_admin}" \
+  OSAC_BOOTSTRAP_TENANT="${TENANT}" \
+  OSAC_BOOTSTRAP_BINDING_NAME=dev-tenant-admin \
+  OSAC_BOOTSTRAP_ROLE_ID=019dd9f6-36cd-78bf-9fa2-1be4464108b0 \
+  python3 /opt/osac-bootstrap/seed-administrator.py
 
 log "Tenant '${TENANT}' ready — log in as one of: ${TENANT_USERS} (password: keycloak default-user-password)"

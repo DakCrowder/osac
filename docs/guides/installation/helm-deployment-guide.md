@@ -28,6 +28,7 @@ permissions, before installing the platform chart.
   - [Phase 1a: install prerequisite Operators](#phase-1a-install-prerequisite-operators)
   - [Phase 1b: install shared infrastructure](#phase-1b-install-shared-infrastructure)
   - [Phase 2: install the OSAC platform](#phase-2-install-the-osac-platform)
+  - [Bootstrap the provider administrator](#bootstrap-the-provider-administrator)
 - [Phase-1 Parameters](#phase-1-parameters)
 - [EVPN host networking (VMaaS)](#evpn-host-networking-vmaas)
 - [Separate VMaaS workload cluster](#separate-vmaas-workload-cluster)
@@ -612,6 +613,26 @@ resource. Helm 3 does not support `--force-conflicts`.
 `my-values.yaml` contains per-service configuration, its full parameter
 reference, and verification steps; see the
 [customer install guide](https://github.com/osac-project/osac/blob/main/docs/guides/installation/customer-install-guide.md).
+
+### Bootstrap the provider administrator
+
+For a fresh installation, choose an existing user in the OSAC Keycloak realm
+and add this setting to the Phase 2 values file, `my-values.yaml`.
+
+```yaml
+service:
+  auth:
+    bootstrapProviderAdminUsername: "<keycloak-username>"
+```
+
+The post-install hook runs as the installer service account. It creates the
+OSAC User and the Cloud Provider Admin RoleBinding in the `system` tenant and
+waits for the binding to synchronize. Set the username before installing to
+make the first human administrator available. Dev and CI profiles bootstrap
+the bundled `admin` fixture.
+
+Apply this release to fresh installs and rebuildable dev clusters. If cutover
+fails, recreate the environment with the prior matching image and charts.
 
 ## Phase-1 Parameters
 

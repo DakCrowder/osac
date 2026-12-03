@@ -63,6 +63,7 @@ service:
     caBundle:
       configMap: ca-bundle
   auth:
+    bootstrapProviderAdminUsername: admin
     issuerUrl: "https://keycloak-keycloak.{{ .Values.global.clusterDomain }}/realms/osac"
 
     emergencyServiceAccounts:

@@ -1,0 +1,10 @@
+{{- if .Values.service.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fulfillment-seed-administrator
+  namespace: {{ .Release.Namespace }}
+data:
+  seed-administrator.py: |
+    {{- .Files.Get "files/seed-administrator.py" | nindent 4 }}
+{{- end }}
