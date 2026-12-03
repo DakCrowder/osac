@@ -22,7 +22,7 @@
 #   3. Add the dev users (default tenant1_user, tenant1_admin) as organization
 #      members so their tokens carry the organization claim and they can log in to
 #      the UI and manage resources in the tenant.
-#   4. Seed the existing dev tenant administrator's RoleBinding on initial install.
+#   4. Seed the tenant administrator RoleBinding for the configured user on initial install.
 #
 # Requires KUBECONFIG to point at the kind cluster (set by the Makefile).
 #
@@ -262,7 +262,6 @@ if [[ -n "${tenant_admin}" ]]; then
     OSAC_BOOTSTRAP_TENANT="${TENANT}" \
     OSAC_BOOTSTRAP_BINDING_NAME=dev-tenant-admin \
     OSAC_BOOTSTRAP_ROLE_ID=019dd9f6-36cd-78bf-9fa2-1be4464108b0 \
-    OSAC_BOOTSTRAP_ROLE_NAME=tenant-admin \
     python3 /opt/osac-bootstrap/seed-administrator.py
 fi
 

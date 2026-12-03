@@ -7,10 +7,9 @@ import os
 import ssl
 import subprocess
 import time
-from collections.abc import Callable
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 SERVER = "fulfillment-internal-api:8001"
@@ -21,27 +20,23 @@ class AlreadyExists(Exception):
     pass
 
 
-def keycloak_user_id(username: str, role_name: str, member_id: str | None) -> str:
+def keycloak_user_id(username: str) -> str:
     issuer = os.environ["FULFILLMENT_ISSUER_URL"].rstrip("/")
     base, separator, realm = issuer.rpartition("/realms/")
     if not base.startswith("https://") or not separator or not realm or "/" in realm:
         raise RuntimeError("bootstrap requires a Keycloak HTTPS realm issuer")
-    admin_url = f"{base}/admin/realms/{realm}"
-    context = ssl.create_default_context(cafile=CA_FILE)
-
-    def get(path: str, operation: str) -> list[dict[str, Any]]:
-        request = Request(admin_url + path)
-        request.add_unredirected_header("Authorization", f"Bearer {os.environ['OSAC_BOOTSTRAP_TOKEN']}")
-        try:
-            with urlopen(request, context=context, timeout=10) as response:
-                return json.load(response)
-        except HTTPError as error:
-            raise RuntimeError(f"Keycloak {operation} failed (HTTP {error.code})") from None
-        except URLError:
-            raise RuntimeError(f"Keycloak {operation} failed (transport error)") from None
-
     query = urlencode({"username": username, "exact": "true", "max": 2})
-    users = get(f"/users?{query}", "user lookup")
+    request = Request(f"{base}/admin/realms/{realm}/users?{query}")
+    request.add_unredirected_header("Authorization", f"Bearer {os.environ['OSAC_BOOTSTRAP_TOKEN']}")
+    context = ssl.create_default_context(cafile=CA_FILE)
+    try:
+        with urlopen(request, context=context, timeout=10) as response:
+            users = json.load(response)
+    except HTTPError as error:
+        raise RuntimeError(f"Keycloak user lookup failed (HTTP {error.code})") from None
+    except URLError:
+        raise RuntimeError("Keycloak user lookup failed (transport error)") from None
+
     if (
         len(users) != 1
         or users[0].get("username") != username
@@ -49,19 +44,7 @@ def keycloak_user_id(username: str, role_name: str, member_id: str | None) -> st
         or users[0].get("serviceAccountClientId")
     ):
         raise RuntimeError("configured administrator must be an existing enabled Keycloak user")
-    user_id = users[0]["id"]
-    if role_name == "tenant-admin" and user_id != member_id:
-        raise RuntimeError("configured administrator must be a member of the dev tenant organization")
-
-    user_path = f"/users/{quote(user_id, safe='')}"
-    roles = get(f"{user_path}/role-mappings/realm/composite", "realm role lookup")
-    if any(role.get("name") == role_name for role in roles):
-        return user_id
-    if role_name == "cloud-provider-admin":
-        groups = get(f"{user_path}/groups?search=admins", "group lookup")
-        if any(group.get("name") == "admins" for group in groups):
-            return user_id
-    raise RuntimeError("configured administrator does not have the required legacy Keycloak grant")
+    return users[0]["id"]
 
 
 def request(resource: str, method: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -114,28 +97,15 @@ def ensure(resource: str, filter_: str, body: dict[str, Any]) -> dict[str, Any]:
         return items[0]
 
 
-def wait_for(
-    collection: str,
-    resource: dict[str, Any],
-    predicate: Callable[[dict[str, Any]], bool],
-    deadline: float,
-    message: str,
-) -> dict[str, Any]:
-    while not predicate(resource):
-        if time.monotonic() >= deadline:
-            raise RuntimeError(message)
-        time.sleep(3)
-        resource = request(collection, "Get", {"id": resource["id"]})["object"]
-    return resource
-
-
 def main() -> None:
     role_id = os.environ["OSAC_BOOTSTRAP_ROLE_ID"]
-    role_name = os.environ["OSAC_BOOTSTRAP_ROLE_NAME"]
     tenant = os.environ["OSAC_BOOTSTRAP_TENANT"]
     binding_name = os.environ["OSAC_BOOTSTRAP_BINDING_NAME"]
     username = os.environ["OSAC_BOOTSTRAP_USERNAME"]
-    expected_id = keycloak_user_id(username, role_name, os.environ.get("OSAC_BOOTSTRAP_MEMBER_ID"))
+    expected_id = keycloak_user_id(username)
+    member_id = os.environ.get("OSAC_BOOTSTRAP_MEMBER_ID")
+    if member_id is not None and member_id != expected_id:
+        raise RuntimeError("configured administrator must be a member of the dev tenant organization")
     deadline = time.monotonic() + 300
     tenant_filter = f"this.metadata.tenant == {json.dumps(tenant)}"
     user = ensure(
@@ -146,28 +116,14 @@ def main() -> None:
     )
     if not user.get("spec", {}).get("enabled"):
         raise RuntimeError("bootstrap User is disabled")
-    user = wait_for(
-        "Users",
-        user,
-        lambda obj: obj.get("status", {}).get("keycloakUserId"),
-        deadline,
-        "configured administrator did not resolve to a Keycloak user",
-    )
+    # The RoleBinding reconciler needs the linked identity for role assignment.
+    while not user.get("status", {}).get("keycloakUserId"):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("configured administrator did not resolve to a Keycloak user")
+        time.sleep(3)
+        user = request("Users", "Get", {"id": user["id"]})["object"]
     if user["status"]["keycloakUserId"] != expected_id:
         raise RuntimeError("bootstrap User is linked to a different Keycloak identity")
-
-    def binding_ready(obj: dict[str, Any]) -> bool:
-        spec = obj.get("spec", {})
-        if (
-            spec.get("role", {}).get("id") != role_id
-            or [ref.get("id") for ref in spec.get("users", [])] != [user["id"]]
-            or spec.get("serviceAccounts")
-        ):
-            raise RuntimeError("bootstrap RoleBinding has unexpected contents")
-        state = obj.get("status", {}).get("state")
-        if state == "ROLE_BINDING_STATE_FAILED":
-            raise RuntimeError("administrator RoleBinding synchronization failed")
-        return state == "ROLE_BINDING_STATE_READY"
 
     binding = ensure(
         "RoleBindings",
@@ -178,9 +134,16 @@ def main() -> None:
             "spec": {"role": {"id": role_id, "tenant": "shared"}, "users": [{"id": user["id"]}]},
         },
     )
-    wait_for(
-        "RoleBindings", binding, binding_ready, deadline, "administrator RoleBinding did not synchronize to Keycloak"
-    )
+    metadata = binding.get("metadata", {})
+    spec = binding.get("spec", {})
+    if (
+        metadata.get("name") != binding_name
+        or metadata.get("tenant") != tenant
+        or spec.get("role", {}).get("id") != role_id
+        or [ref.get("id") for ref in spec.get("users", [])] != [user["id"]]
+        or spec.get("serviceAccounts")
+    ):
+        raise RuntimeError("bootstrap RoleBinding has unexpected contents")
 
 
 if __name__ == "__main__":

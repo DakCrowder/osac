@@ -60,8 +60,6 @@ spec:
         env:
         - name: OSAC_BOOTSTRAP_ROLE_ID
           value: "019dd9f6-36cb-7824-ac1c-6455d8a7a9b5"
-        - name: OSAC_BOOTSTRAP_ROLE_NAME
-          value: cloud-provider-admin
         - name: OSAC_BOOTSTRAP_TENANT
           value: system
         - name: OSAC_BOOTSTRAP_BINDING_NAME

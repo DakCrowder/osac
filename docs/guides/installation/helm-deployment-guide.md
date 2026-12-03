@@ -616,9 +616,9 @@ reference, and verification steps; see the
 
 ### Bootstrap the provider administrator
 
-For a fresh installation, choose an enabled user in the OSAC Keycloak realm who
-already has provider administrator access through the `admins` group or the
-`cloud-provider-admin` realm role. Add this setting to the Phase 2 values file,
+For a fresh installation, choose an enabled user in the OSAC Keycloak realm to
+receive the Cloud Provider Admin RoleBinding. The user can have any existing
+roles or groups, including none. Add this setting to the Phase 2 values file,
 `my-values.yaml`.
 
 ```yaml
@@ -627,17 +627,16 @@ service:
     bootstrapProviderAdminUsername: "<keycloak-username>"
 ```
 
-The post-install hook uses the existing Fulfillment installer client
-credential. It verifies the user's current grant, creates or reuses the OSAC
-User and Cloud Provider Admin RoleBinding in the `system` tenant, and waits
-for the binding to synchronize. The reconciler projects the binding's role to
-Keycloak, where the existing grant and the projected role can both authorize
-the user. Leave the setting empty to skip seeding. Dev and CI profiles seed
-the bundled `admin` fixture.
+The post-install hook uses the Fulfillment installer client credential. It
+creates or reuses the OSAC User in the `system` tenant and verifies that it
+links to the configured Keycloak account. The hook completes once Fulfillment
+returns the expected Cloud Provider Admin RoleBinding. The reconciler projects
+the binding's role to Keycloak asynchronously. Leave the setting empty to skip
+seeding. Dev and CI profiles seed the bundled `admin` fixture.
 
 With externally managed Keycloak, the client configured in
-`service.auth.controllerCredentials` needs to read users and their group and
-realm-role mappings in the OSAC realm.
+`service.auth.controllerCredentials` needs permission to look up users in the
+OSAC realm for this hook.
 
 ## Phase-1 Parameters
 

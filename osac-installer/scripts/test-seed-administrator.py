@@ -31,20 +31,15 @@ class SeedAdministratorTest(unittest.TestCase):
                 {
                     "FULFILLMENT_ISSUER_URL": "https://keycloak.test/realms/osac",
                     "OSAC_BOOTSTRAP_TOKEN": "test-token",
-                    "OSAC_BOOTSTRAP_ROLE_ID": "role-id",
-                    "OSAC_BOOTSTRAP_ROLE_NAME": "cloud-provider-admin",
+                    "OSAC_BOOTSTRAP_ROLE_ID": "provider-role-id",
                     "OSAC_BOOTSTRAP_TENANT": "system",
                     "OSAC_BOOTSTRAP_BINDING_NAME": "bootstrap-provider-admin",
-                    "OSAC_BOOTSTRAP_USERNAME": "admin",
+                    "OSAC_BOOTSTRAP_USERNAME": "provider-user",
                 },
                 clear=True,
             )
         )
-        self.keycloak = {
-            "/users?username=admin&exact=true&max=2": [{"id": "kc-id", "username": "admin", "enabled": True}],
-            "/users/kc-id/role-mappings/realm/composite": [],
-            "/users/kc-id/groups?search=admins": [{"name": "admins"}],
-        }
+        self.keycloak_users = [{"id": "kc-id", "username": "provider-user", "enabled": True}]
         self.tls = self.enterContext(patch.object(seed.ssl, "create_default_context"))
         self.enterContext(patch.object(seed, "urlopen", side_effect=self.keycloak_get))
         self.enterContext(patch.object(seed.time, "sleep"))
@@ -59,55 +54,93 @@ class SeedAdministratorTest(unittest.TestCase):
         self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
         self.assertIs(context, self.tls.return_value)
         self.assertEqual(timeout, 10)
-        route = url.path.removeprefix("/admin/realms/osac")
-        if url.query:
-            route += f"?{url.query}"
-        return io.BytesIO(json.dumps(self.keycloak[route]).encode())
+        self.assertEqual(url.path, "/admin/realms/osac/users")
+        username = os.environ["OSAC_BOOTSTRAP_USERNAME"]
+        self.assertEqual(url.query, f"username={username}&exact=true&max=2")
+        return io.BytesIO(json.dumps(self.keycloak_users).encode())
 
     def fulfillment_rpc(
         self: SeedAdministratorTest, resource: str, method: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
         if method == "List":
-            self.assertIn('this.metadata.tenant == "system"', payload["filter"])
+            tenant = os.environ["OSAC_BOOTSTRAP_TENANT"]
+            self.assertIn(f'this.metadata.tenant == "{tenant}"', payload["filter"])
             self.assertIn("this.metadata.deletion_timestamp == null", payload["filter"])
+            if resource == "Users":
+                username = os.environ["OSAC_BOOTSTRAP_USERNAME"]
+                self.assertIn(f'this.spec.username == "{username}"', payload["filter"])
+            else:
+                binding_name = os.environ["OSAC_BOOTSTRAP_BINDING_NAME"]
+                self.assertIn(f'this.metadata.name == "{binding_name}"', payload["filter"])
             self.assertEqual(payload["limit"], 2)
             return {"items": [self.resources[resource]] if resource in self.resources else []}
         if method == "Create":
             obj = {**payload["object"], "id": resource + "-id"}
+            if resource == "RoleBindings":
+                obj["status"] = {"state": "ROLE_BINDING_STATE_PENDING"}
             self.resources[resource] = obj
             return {"object": obj}
         self.assertEqual(method, "Get")
+        self.assertEqual(resource, "Users")
         obj = self.resources[resource]
         self.assertEqual(payload, {"id": obj["id"]})
-        if resource == "Users":
-            obj["status"] = {"keycloakUserId": "kc-id"}
-        else:
-            obj["status"] = {"state": "ROLE_BINDING_STATE_READY"}
+        obj["status"] = {"keycloakUserId": self.keycloak_users[0]["id"]}
         return {"object": obj}
 
-    def test_first_run_and_replay(self: SeedAdministratorTest) -> None:
-        seed.main()
-        self.assertEqual(self.resources["Users"]["spec"], {"username": "admin", "enabled": True})
+    def assert_seeded_binding(self: SeedAdministratorTest, username: str, tenant: str, name: str, role_id: str) -> None:
+        user = self.resources["Users"]
+        self.assertEqual(user["metadata"]["tenant"], tenant)
+        self.assertEqual(user["spec"], {"username": username, "enabled": True})
         binding = self.resources["RoleBindings"]
-        self.assertEqual(binding["metadata"], {"name": "bootstrap-provider-admin", "tenant": "system"})
+        self.assertEqual(binding["metadata"], {"name": name, "tenant": tenant})
+        self.assertEqual(binding["spec"], {"role": {"id": role_id, "tenant": "shared"}, "users": [{"id": user["id"]}]})
+        self.assertEqual(binding["status"]["state"], "ROLE_BINDING_STATE_PENDING")
+
+    def test_provider_user_without_legacy_grants_and_replay(self: SeedAdministratorTest) -> None:
+        seed.main()
+        self.assert_seeded_binding("provider-user", "system", "bootstrap-provider-admin", "provider-role-id")
         self.assertEqual(
-            binding["spec"], {"role": {"id": "role-id", "tenant": "shared"}, "users": [{"id": "Users-id"}]}
+            [call.args[:2] for call in self.rpc.call_args_list],
+            [
+                ("Users", "List"),
+                ("Users", "Create"),
+                ("Users", "Get"),
+                ("RoleBindings", "List"),
+                ("RoleBindings", "Create"),
+            ],
         )
         self.rpc.reset_mock()
         seed.main()
         self.assertEqual([call.args[1] for call in self.rpc.call_args_list], ["List", "List"])
 
-    def test_unprivileged_user_is_rejected_before_writes(self: SeedAdministratorTest) -> None:
-        self.keycloak["/users/kc-id/groups?search=admins"] = [{"name": "admins-extra"}]
-        with self.assertRaisesRegex(RuntimeError, "required legacy Keycloak grant"):
+    def test_tenant_user_without_legacy_grants(self: SeedAdministratorTest) -> None:
+        self.keycloak_users = [{"id": "tenant-kc-id", "username": "tenant-user", "enabled": True}]
+        with patch.dict(
+            os.environ,
+            {
+                "OSAC_BOOTSTRAP_USERNAME": "tenant-user",
+                "OSAC_BOOTSTRAP_MEMBER_ID": "tenant-kc-id",
+                "OSAC_BOOTSTRAP_TENANT": "tenant1",
+                "OSAC_BOOTSTRAP_BINDING_NAME": "dev-tenant-admin",
+                "OSAC_BOOTSTRAP_ROLE_ID": "tenant-role-id",
+            },
+        ):
+            seed.main()
+        self.assert_seeded_binding("tenant-user", "tenant1", "dev-tenant-admin", "tenant-role-id")
+
+    def test_disabled_keycloak_user_is_rejected_before_writes(self: SeedAdministratorTest) -> None:
+        self.keycloak_users[0]["enabled"] = False
+        with self.assertRaisesRegex(RuntimeError, "existing enabled Keycloak user"):
             seed.main()
         self.rpc.assert_not_called()
 
     def test_tenant_admin_must_match_the_organization_member(self: SeedAdministratorTest) -> None:
-        self.keycloak["/users/kc-id/role-mappings/realm/composite"] = [{"name": "tenant-admin"}]
-        self.assertEqual(seed.keycloak_user_id("admin", "tenant-admin", "kc-id"), "kc-id")
-        with self.assertRaisesRegex(RuntimeError, "member of the dev tenant organization"):
-            seed.keycloak_user_id("admin", "tenant-admin", "different-id")
+        with (
+            patch.dict(os.environ, {"OSAC_BOOTSTRAP_MEMBER_ID": "different-id", "OSAC_BOOTSTRAP_TENANT": "tenant1"}),
+            self.assertRaisesRegex(RuntimeError, "member of the dev tenant organization"),
+        ):
+            seed.main()
+        self.rpc.assert_not_called()
 
     def test_stale_user_link_is_rejected_before_binding(self: SeedAdministratorTest) -> None:
         self.resources["Users"] = {
@@ -120,7 +153,11 @@ class SeedAdministratorTest(unittest.TestCase):
         self.assertEqual([call.args[0] for call in self.rpc.call_args_list], ["Users"])
 
     def test_conflicting_binding_is_rejected(self: SeedAdministratorTest) -> None:
-        self.resources["RoleBindings"] = {"id": "conflict", "spec": {"role": {"id": "another-role"}}}
+        self.resources["RoleBindings"] = {
+            "id": "conflict",
+            "metadata": {"name": "bootstrap-provider-admin", "tenant": "system"},
+            "spec": {"role": {"id": "another-role", "tenant": "shared"}, "users": [{"id": "Users-id"}]},
+        }
         with self.assertRaisesRegex(RuntimeError, "RoleBinding has unexpected contents"):
             seed.main()
         self.assertEqual(self.resources["RoleBindings"]["id"], "conflict")

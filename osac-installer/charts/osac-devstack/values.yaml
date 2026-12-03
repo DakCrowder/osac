@@ -113,7 +113,8 @@ tenant:
   enabled: true
   name: tenant1
   users: "tenant1_user,tenant1_admin"  # Comma-separated
-  adminUsername: tenant1_admin  # Existing tenant admin from users. Empty disables seeding.
+  # User from tenant.users to receive the tenant administrator RoleBinding. Empty skips seeding.
+  adminUsername: tenant1_admin
   keycloak:
     namespace: keycloak
     realm: osac
