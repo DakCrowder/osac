@@ -1522,12 +1522,10 @@ var _ = Describe("Role mutation decisions in the authorization interceptor", fun
 	const targetTenant = "target-tenant"
 
 	targetGrant := &authz.Grants{Tenant: targetTenant}
-	// Create and Update attach the grants of the tenants visible to the caller.
 	writeDecision := &RoleMutationDecision{Grants: map[string]*authz.Grants{
+		homeTenant:   {Tenant: homeTenant},
 		targetTenant: targetGrant,
 	}}
-	// Delete only needs the authorized tenant scope, not the delegation grants.
-	deleteDecision := &RoleMutationDecision{}
 
 	DescribeTable("attaches the appropriate decision for each RPC",
 		func(ctx context.Context, method string, want *RoleMutationDecision) {
@@ -1569,10 +1567,10 @@ var _ = Describe("Role mutation decisions in the authorization interceptor", fun
 		Entry("public RoleBinding Update", publicv1.RoleBindings_Update_FullMethodName, writeDecision),
 		Entry("private RoleBinding Create", privatev1.RoleBindings_Create_FullMethodName, writeDecision),
 		Entry("private RoleBinding Update", privatev1.RoleBindings_Update_FullMethodName, writeDecision),
-		Entry("public Role Delete", publicv1.Roles_Delete_FullMethodName, deleteDecision),
-		Entry("private Role Delete", privatev1.Roles_Delete_FullMethodName, deleteDecision),
-		Entry("public RoleBinding Delete", publicv1.RoleBindings_Delete_FullMethodName, deleteDecision),
-		Entry("private RoleBinding Delete", privatev1.RoleBindings_Delete_FullMethodName, deleteDecision),
+		Entry("public Role Delete", publicv1.Roles_Delete_FullMethodName, writeDecision),
+		Entry("private Role Delete", privatev1.Roles_Delete_FullMethodName, writeDecision),
+		Entry("public RoleBinding Delete", publicv1.RoleBindings_Delete_FullMethodName, writeDecision),
+		Entry("private RoleBinding Delete", privatev1.RoleBindings_Delete_FullMethodName, writeDecision),
 		Entry("private Tenant Create", privatev1.Tenants_Create_FullMethodName, writeDecision),
 		Entry("private Tenant Update", privatev1.Tenants_Update_FullMethodName, writeDecision),
 		Entry("read", publicv1.Roles_Get_FullMethodName, nil),

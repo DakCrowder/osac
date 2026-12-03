@@ -27,7 +27,6 @@ import (
 	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/osac-project/osac/fulfillment-service/internal/authz"
 	"github.com/osac-project/osac/fulfillment-service/internal/collections"
 	"github.com/osac-project/osac/fulfillment-service/internal/reflection"
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
@@ -301,7 +300,7 @@ func (i *GrpcAuthzInterceptor) authorizeWithToken(ctx context.Context, method st
 	// Store subject in context
 	result = ContextWithSubject(ctx, subject)
 	result = ContextWithAuthenticationMethod(result, authContext.AuthMethod)
-	result = withRoleMutationDecision(result, method, subject.Tenants, decision)
+	result = withRoleMutationDecision(result, method, decision)
 
 	logger.DebugContext(
 		result,
@@ -311,30 +310,32 @@ func (i *GrpcAuthzInterceptor) authorizeWithToken(ctx context.Context, method st
 	return
 }
 
+var roleMutationMethods = collections.NewSet(
+	publicv1.Roles_Create_FullMethodName,
+	publicv1.Roles_Update_FullMethodName,
+	publicv1.Roles_Delete_FullMethodName,
+	publicv1.RoleBindings_Create_FullMethodName,
+	publicv1.RoleBindings_Update_FullMethodName,
+	publicv1.RoleBindings_Delete_FullMethodName,
+	privatev1.Roles_Create_FullMethodName,
+	privatev1.Roles_Update_FullMethodName,
+	privatev1.Roles_Delete_FullMethodName,
+	privatev1.RoleBindings_Create_FullMethodName,
+	privatev1.RoleBindings_Update_FullMethodName,
+	privatev1.RoleBindings_Delete_FullMethodName,
+	privatev1.Tenants_Create_FullMethodName,
+	privatev1.Tenants_Update_FullMethodName,
+)
+
 func withRoleMutationDecision(ctx context.Context, method string,
-	tenants collections.Set[string], decision *AuthzDecision) context.Context {
-	if decision.TenantGrants == nil {
+	decision *AuthzDecision) context.Context {
+	if decision.TenantGrants == nil || !roleMutationMethods.Contains(method) {
 		return ctx
 	}
-	switch method {
-	case publicv1.Roles_Create_FullMethodName, publicv1.Roles_Update_FullMethodName,
-		publicv1.RoleBindings_Create_FullMethodName, publicv1.RoleBindings_Update_FullMethodName,
-		privatev1.Roles_Create_FullMethodName, privatev1.Roles_Update_FullMethodName,
-		privatev1.RoleBindings_Create_FullMethodName, privatev1.RoleBindings_Update_FullMethodName,
-		privatev1.Tenants_Create_FullMethodName, privatev1.Tenants_Update_FullMethodName:
-		grants := make(map[string]*authz.Grants)
-		for tenant, grant := range decision.TenantGrants {
-			if tenants.Contains(tenant) {
-				grants[tenant] = grant
-			}
-		}
-		return ContextWithRoleMutationDecision(ctx, RoleMutationDecision{Grants: grants, PlatformGrant: decision.PlatformGrant})
-	case publicv1.Roles_Delete_FullMethodName, publicv1.RoleBindings_Delete_FullMethodName,
-		privatev1.Roles_Delete_FullMethodName, privatev1.RoleBindings_Delete_FullMethodName:
-		return ContextWithRoleMutationDecision(ctx, RoleMutationDecision{PlatformGrant: decision.PlatformGrant})
-	default:
-		return ctx
-	}
+	return ContextWithRoleMutationDecision(ctx, RoleMutationDecision{
+		Grants:        decision.TenantGrants,
+		PlatformGrant: decision.PlatformGrant,
+	})
 }
 
 // extractId tries to extract the identifier of the object from the incoming request message. For get and delete
