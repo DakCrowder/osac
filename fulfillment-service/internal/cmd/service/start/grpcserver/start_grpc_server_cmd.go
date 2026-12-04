@@ -546,7 +546,7 @@ func (c *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:
 	evaluator, err := auth.NewEvaluator().
 		AddEmergencyServiceAccounts(c.args.emergencyServiceAccounts).
 		SetManagedServiceAccountResolver(serviceaccounts.ResolveAuthorization).
-		SetHumanRolePermissions(dao.GrantStore{}.LoadHumanRolePermissions, permissionCatalog).
+		SetRolePermissions(database.LoadRolePermissions, permissionCatalog).
 		SetAAPSecretReaderIssuer(aapSecretReaderIssuer).
 		Build()
 	if err != nil {
@@ -1042,7 +1042,7 @@ func (c *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:
 
 // anonymousMethodsRegex is regular expression for the methods that are considered public, including the capabilities,
 // JWKS, and health methods. These will skip authentication and authorization. gRPC reflection requires a valid JWT
-// and is authorized separately in authz.rego.
+// and a Role grant.
 const anonymousMethodsRegex = `^/(osac\.public\.v1\.(Capabilities/|JsonWebKeySet/)|grpc\.health\.).*$`
 
 const shortHelp = `Starts the gRPC server`
@@ -1053,7 +1053,7 @@ Starts the gRPC server.
 
 const grpcAuthnTypeFlagHelp = `
 _TYPE_ - **Deprecated and ignored.** The service now always uses
-the built-in JWKS authentication and Rego authorization. This flag
+the built-in JWKS authentication and PostgreSQL authorization. This flag
 is accepted for backward compatibility but has no effect.
  auth service.`
 
