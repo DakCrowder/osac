@@ -83,6 +83,7 @@ var _ = Describe("Users Server", func() {
 				Expect(bindings).To(HaveLen(1))
 				binding := bindings[0]
 				Expect(binding.GetMetadata().GetCreator()).To(Equal(auth.SystemTenant))
+				Expect(binding.GetMetadata().GetName()).To(MatchRegexp("^default-user-[0-9a-f]{32}$"))
 				role := binding.GetSpec().GetRole()
 				Expect(role.GetId()).To(Equal(roleID))
 				Expect(role.GetName()).To(Equal(roleName))
@@ -117,19 +118,18 @@ var _ = Describe("Users Server", func() {
 		})
 
 		DescribeTable("rolls back the User when the default cannot be assigned",
-			func(invalidRole bool, wantCode codes.Code) {
-				if invalidRole {
-					setTenantDefault("missing-default")
-				} else {
-					_, err := suiteTx.Exec(ctx, "alter table role_bindings add constraint reject_new_bindings check (false) not valid")
-					Expect(err).ToNot(HaveOccurred())
-				}
+			func(prepare func(string), wantCode codes.Code) {
+				// A caller-supplied ID can be longer than a DNS label and include other characters.
+				const userID = "urn:osac:user:identifier-longer-than-the-maximum-length-of-a-dns-label"
+				prepare(userID)
 				Expect(suiteTx.End(ctx)).To(Succeed())
 				suiteTx = nil
 
 				tx, err := tm.Begin(ctx)
 				Expect(err).ToNot(HaveOccurred())
-				_, createErr := privateServer.Create(database.TxIntoContext(ctx, tx), request())
+				req := request()
+				req.GetObject().SetId(userID)
+				_, createErr := privateServer.Create(database.TxIntoContext(ctx, tx), req)
 				Expect(tx.End(ctx)).To(Succeed())
 				Expect(status.Code(createErr)).To(Equal(wantCode))
 				var exists bool
@@ -137,8 +137,19 @@ var _ = Describe("Users Server", func() {
 					testTenant, username).Scan(&exists)).To(Succeed())
 				Expect(exists).To(BeFalse())
 			},
-			Entry("fails when its configured Role is unavailable", true, codes.InvalidArgument),
-			Entry("fails when binding insertion fails", false, codes.Internal),
+			Entry("fails when its configured Role is unavailable", func(string) {
+				setTenantDefault("missing-default")
+			}, codes.InvalidArgument),
+			Entry("fails when binding insertion fails", func(string) {
+				_, err := suiteTx.Exec(ctx, "alter table role_bindings add constraint reject_new_bindings check (false) not valid")
+				Expect(err).To(Succeed())
+			}, codes.Internal),
+			Entry("fails when the generated name belongs to another binding", func(userID string) {
+				_, err := suiteTx.Exec(ctx, `
+					insert into role_bindings (id, name, tenant, data) values ('existing-binding', $1, $2, '{}')
+					`, userDefaultRoleBindingName(userID), auth.SharedTenant)
+				Expect(err).To(Succeed())
+			}, codes.FailedPrecondition),
 		)
 	})
 

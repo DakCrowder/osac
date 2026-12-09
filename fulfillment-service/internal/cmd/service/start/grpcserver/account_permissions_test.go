@@ -192,6 +192,65 @@ var _ = Describe("PostgreSQL RPC permissions", func() {
 		return response.GetObject().GetStatus().GetAllowed()
 	}
 
+	It("assigns the configured default with Users.Create permission alone", func() {
+		_, err := observer.Exec(ctx, `
+			update roles set data = jsonb_set(data, '{spec,permissions}',
+				'[{"service":"osac.public.users","methods":["create"]}]')
+			where id = $1`, tenantAdminRoleID)
+		Expect(err).To(Succeed())
+		setDefault := func(roleID string) {
+			GinkgoHelper()
+			_, err := observer.Exec(ctx, `
+				update tenants set data = jsonb_build_object('spec',
+					jsonb_build_object('default_role', jsonb_build_object('id', $2::text)))
+				where id = $1`, tenant, roleID)
+			Expect(err).To(Succeed())
+		}
+
+		creator := caller("tenant-admin")
+		users := publicv1.NewUsersClient(client)
+		createUser := func(name string) (*publicv1.UsersCreateResponse, error) {
+			return users.Create(creator, publicv1.UsersCreateRequest_builder{
+				Object: publicv1.User_builder{
+					Metadata: publicv1.Metadata_builder{Name: name, Tenant: tenant}.Build(),
+					Spec:     publicv1.UserSpec_builder{Username: name}.Build(),
+				}.Build(),
+			}.Build())
+		}
+
+		setDefault(tenantIDPManagerRoleID)
+		user, err := createUser("new-user")
+		Expect(err).To(Succeed())
+		Expect(user.GetObject().GetMetadata().GetTenant()).To(Equal(tenant))
+		userID := user.GetObject().GetId()
+		var bindingRoleID string
+		Expect(observer.QueryRow(ctx, `
+			select data #>> '{spec,role,id}'
+			from role_bindings where tenant = $1
+			  and data #> '{spec,users}' @> jsonb_build_array(jsonb_build_object('id', $2::text))
+			`, tenant, userID).Scan(&bindingRoleID)).To(Succeed())
+		Expect(bindingRoleID).To(Equal(tenantIDPManagerRoleID))
+
+		_, err = publicv1.NewRoleBindingsClient(client).Create(creator, publicv1.RoleBindingsCreateRequest_builder{
+			Object: publicv1.RoleBinding_builder{
+				Metadata: publicv1.Metadata_builder{Name: "manual-binding", Tenant: tenant}.Build(),
+				Spec: publicv1.RoleBindingSpec_builder{
+					Role:  publicv1.RoleReference_builder{Id: tenantUserRoleID}.Build(),
+					Users: []*publicv1.UserReference{publicv1.UserReference_builder{Id: userID}.Build()},
+				}.Build(),
+			}.Build(),
+		}.Build())
+		Expect(status.Code(err)).To(Equal(codes.PermissionDenied))
+
+		const localRoleID = "onboarding-local-role"
+		_, err = observer.Exec(ctx, "insert into roles (id, name, tenant, data) values ($1, $1, $2, '{}')", localRoleID, tenant)
+		Expect(err).To(Succeed())
+		setDefault(localRoleID)
+		_, err = createUser("user-with-local-default")
+		Expect(status.Code(err)).To(Equal(codes.PermissionDenied))
+		Expect(status.Convert(err).Message()).To(ContainSubstring("only platform administrators may bind a tenant-defined Role to users"))
+	})
+
 	It("applies committed edits and deletion to a live RPC and its review using the same JWT", func() {
 		user := caller("")
 		admin := newCaller(jwt.MapClaims{"username": "platform-admin", "groups": []any{"admins"}})

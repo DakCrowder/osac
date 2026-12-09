@@ -15,6 +15,8 @@ package servers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 
@@ -174,9 +176,12 @@ func (s *PrivateUsersServer) assignDefaultRole(ctx context.Context, user *privat
 		return err
 	}
 
+	name := userDefaultRoleBindingName(user.GetId())
+	// Onboarding runs under Users.Create. This in-process call still validates the binding
+	// with the original caller's identity, including the Keycloak delegation restrictions.
 	_, err = s.roleBindings.Create(ctx, privatev1.RoleBindingsCreateRequest_builder{
 		Object: privatev1.RoleBinding_builder{
-			Metadata: privatev1.Metadata_builder{Name: user.GetId(), Tenant: tenant}.Build(),
+			Metadata: privatev1.Metadata_builder{Name: name, Tenant: tenant}.Build(),
 			Spec: privatev1.RoleBindingSpec_builder{
 				Role:  privatev1.RoleReference_builder{Id: roleID}.Build(),
 				Users: []*privatev1.UserReference{privatev1.UserReference_builder{Id: user.GetId()}.Build()},
@@ -184,9 +189,16 @@ func (s *PrivateUsersServer) assignDefaultRole(ctx context.Context, user *privat
 		}.Build(),
 	}.Build())
 	if status.Code(err) == codes.AlreadyExists {
-		return status.Error(codes.FailedPrecondition, "default RoleBinding already exists")
+		s.logger.WarnContext(ctx, "Default RoleBinding name already exists",
+			slog.String("tenant", tenant), slog.String("name", name))
+		return status.Error(codes.FailedPrecondition, "default RoleBinding name already exists")
 	}
 	return err
+}
+
+func userDefaultRoleBindingName(userID string) string {
+	digest := sha256.Sum256([]byte(userID))
+	return "default-user-" + hex.EncodeToString(digest[:16])
 }
 
 func (s *PrivateUsersServer) Update(ctx context.Context,
