@@ -67,3 +67,47 @@ func LoadRolePermissions(
 	}
 	return result, rows.Err()
 }
+
+// LoadHumanRoleBindings resolves live user and role references in the verified
+// organization tenants. The Keycloak subject pins grants to the broker identity
+// even if the username is subsequently reused.
+func LoadHumanRoleBindings(ctx context.Context, tenants []string, username, subject string,
+) (result map[string][]authz.RoleKey, err error) {
+	tx, err := TxFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.ReportError(&err)
+
+	rows, err := tx.Query(ctx, `
+		select distinct b.tenant, r.id, r.tenant
+		from users u
+		join role_bindings b on b.tenant = u.tenant
+			and b.data->'spec'->'users' @> jsonb_build_array(jsonb_build_object('id', u.id))
+		join roles r on r.id = b.data #>> '{spec,role,id}'
+			and r.tenant in (b.tenant, 'shared')
+		where u.tenant = any($1)
+			and u.data->'spec'->>'username' = $2
+			and u.data #>> '{status,keycloak_user_id}' = $3
+			and u.data #>> '{spec,enabled}' = 'true'
+			and u.deletion_timestamp = 'epoch'
+			and b.deletion_timestamp = 'epoch'
+			and r.deletion_timestamp = 'epoch'
+		order by b.tenant, r.id, r.tenant
+	`, tenants, username, subject)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result = make(map[string][]authz.RoleKey)
+	for rows.Next() {
+		var tenant string
+		var key authz.RoleKey
+		if err = rows.Scan(&tenant, &key.ID, &key.Tenant); err != nil {
+			return nil, err
+		}
+		result[tenant] = append(result[tenant], key)
+	}
+	return result, rows.Err()
+}

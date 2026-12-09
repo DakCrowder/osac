@@ -161,21 +161,18 @@ The realm includes the **osac-cli** (Public) client:
 
 ### Pre-configured Realm Roles
 
-The realm includes the following roles used by the authorization policy:
+The realm includes three projected roles for browser navigation.
 
-| Role | Description |
-|------|-------------|
-| `cloud-provider-idp-manager` | Provider-wide identity provider management and user lookup |
-| `tenant-admin` | Tenant administrator with full user and IdP management permissions |
-| `tenant-idp-manager` | Tenant IdP manager with IdP configuration permissions only (no user management) |
+| Role | Browser access |
+|------|----------------|
+| `cloud-provider-admin` | Platform administration |
+| `tenant-admin` | Tenant administration |
+| `tenant-idp-manager` | Tenant identity-provider administration |
 
-The tenant-visible shared Role catalog offers `cloud-provider-reader`, `tenant-idp-manager`,
-`tenant-admin`, `tenant-reader`, and `tenant-automation` for explicit RoleBindings. The
-`osac-csi-driver` Role is stored in the system tenant and is visible only to cloud administrators.
-Regular authenticated users receive tenant user permissions by default; no RoleBinding is needed
-for those permissions.
-
-Assign these roles to users by creating a RoleBinding for them.
+Assign human API permissions by creating a RoleBinding for a Fulfillment User. The controller
+projects these three roles to Keycloak. The browser sees the change after projection and token
+refresh. Fulfillment reads the binding on each new API request, including requests with an
+existing access token.
 
 ### Token Audience (`aud` Claim)
 
@@ -619,21 +616,29 @@ Future enhancements may include:
 ## Authorization Configuration
 
 The gRPC authorization interceptor and SelfSubjectAccessReviews use the same evaluator.
-It resolves assignments from verified identity claims or current RoleBindings, reads live Roles
-from PostgreSQL, and expands each Role's permission rules against the permission catalog.
+It matches the verified Keycloak subject to a live Fulfillment User in a tenant from the token’s
+organization claim. It then reads that User’s active RoleBindings and the referenced Roles in
+PostgreSQL. Each requested method is scoped to the tenants where the caller has permission. Existing
+organization and project-group claims continue to determine membership.
+
+The broker is the sole configured trusted OIDC issuer by default. Deployments that accept multiple
+trusted OIDC issuers select the broker with `--human-role-binding-issuer`. Tenant creation writes a
+`tenant-idp-manager` binding for its break-glass User. Fresh installations require separate bootstrap
+of the first human platform admin with a User, membership in the `system` organization, and a
+`cloud-provider-admin` binding in `system`.
 
 ### Role assignments
 
 | Principal | Assignment and scope |
 |------------|----------------------|
-| Platform administrator | The `admins` group or `cloud-provider-admin` realm role selects the shared `cloud-provider-admin` Role with universal tenant scope. |
-| Cloud provider IdP manager | The `cloud-provider-idp-manager` realm role selects the shared Role of the same name. Its grants give the caller global scope for IdP management, including the `system` tenant, and for reading Roles, RoleBindings, and users. Role and RoleBinding mutations follow the caller's tenant and delegation checks. Platform administrators assign this role. |
-| Tenant administrator, IdP manager, or reader | Signed realm roles select the matching shared Roles. The JWT organization claim determines the tenants visible to the caller. |
-| Standard client | The shared `tenant-user` Role supplies standard public API permissions. The UI backend uses this Role for its service-client requests. |
+| Platform administrator | A binding in `system` to the canonical `cloud-provider-admin` Role gives platform-wide access for that Role’s methods. |
+| Cloud provider IdP manager | A binding to the canonical `cloud-provider-idp-manager` Role gives global scope for its IdP management and read methods. Role and RoleBinding mutations still use tenant and delegation checks. |
+| Tenant administrator, IdP manager, or reader | Explicit RoleBindings grant permissions in their tenants. The built-in tenant admin binding also controls full project visibility and protected Secret access in that tenant. |
+| Standard client | The shared `tenant-user` Role supplies fallback permissions in organization tenants where the caller has no active explicit assignment. The UI backend also uses this Role for its service-client requests. |
 | Platform service client | The Keycloak `osac-admin` and `osac-controller` clients select the system `platform-service` Role. The authorized client and service-account username must match. |
 | Kubernetes service account | An account listed by `--emergency-service-accounts` in the server namespace selects the system `kubernetes-emergency` Role. Other Kubernetes service accounts have standard permissions scoped to their namespace. |
 | AAP Secret reader | The dedicated Keycloak client selects the system `aap-secret-reader` Role for private `Secrets/Get`. Fulfillment verifies the issuer, audience, client claims, and service-account username. The Secret server enforces its type and ownership restrictions. |
-| Platform CSI driver | The `osac-csi-driver` realm role selects the system `osac-csi-driver` Role with private Volume permissions across tenants. |
+| Platform CSI driver | The verified `osac-csi-driver` client with its machine realm role selects the system `osac-csi-driver` Role with private Volume permissions across tenants. |
 | Managed service account | The live account, credential Secret, and RoleBindings determine the Role assignment and tenant. |
 
 Managed service-account candidates and the dedicated AAP client use their dedicated
@@ -668,7 +673,7 @@ The authorization system enforces several additional constraints beyond role-bas
 - **System Attribution:** Private API uses `"system"` as creator for all objects
 - **JIT Provisioning:** Regular users are automatically provisioned on first
   access in their home tenant. Provisioning is skipped for managed service accounts
-  and for subjects whose home tenant is unknown, `system`, or `shared`.
+  and for subjects whose home tenant is unknown or `shared`.
 
 The JIT provisioning interceptor (`grpc_jit_provisioning_interceptor.go`) runs after authentication and authorization, creating user records in the database for users who have been granted access.
 
@@ -779,11 +784,11 @@ The fulfillment service uses built-in gRPC interceptors for authentication and a
 
 #### Scenario 3b: Tenant Admin Managing Users
 
-1. User `bob` (realm roles: `["tenant-admin"]`, organization: `["team-a"]`) sends:
+1. User `bob` (RoleBinding to `tenant-admin` in `team-a`, organization: `["team-a"]`) sends:
    `POST /osac.public.v1.Users/Create` with JWT token
 2. **Authorization checks**:
    - Is `bob` authenticated? ✅ Yes
-   - Does `bob` have `tenant-admin` role? ✅ Yes
+   - Does `bob` have a binding to `tenant-admin` in `team-a`? ✅ Yes
    - Is `Users/Create` allowed for tenant admins? ✅ Yes
    - **Result**: Authorized ✅
 3. **Tenancy**:
@@ -804,18 +809,11 @@ The fulfillment service uses built-in gRPC interceptors for authentication and a
    - **Result**: Returns only clusters from `team-a` and `shared`
      tenants ✅
 
-### Applying Roles in Keycloak
+### Assigning human roles
 
-The pre-configured realm includes the roles needed by the authorization policy. To assign roles:
-
-1. **Assign Roles to Users**:
-   - Go to **Users** → Select user → **Role mapping** tab
-   - Click **Assign role**
-   - Select one of: `tenant-admin`, `tenant-idp-manager`
-
-2. **Roles are included in tokens automatically**: The `roles` client scope (included in
-   `osac-cli` default scopes) maps realm roles into the `realm_access.roles` claim in access
-   tokens. No additional mapper configuration is needed.
+Create a RoleBinding in the User’s tenant and reference the desired Role. The
+administrator can check the binding’s status to confirm the browser’s realm
+role has been projected. API authorization follows the committed binding.
 
 ## Verification
 
@@ -923,7 +921,7 @@ Test that authorization rules are working:
    - Verify denial of admin-only methods (e.g., hub operations)
 
 2. **Test as a tenant admin** (should have client + user management access):
-   - Login with a user that has the `tenant-admin` realm role
+   - Login with a user that has a `tenant-admin` RoleBinding in their tenant
    - Verify access to user management: `osac get user`
 
 3. **Test as an admin** (should have full access):

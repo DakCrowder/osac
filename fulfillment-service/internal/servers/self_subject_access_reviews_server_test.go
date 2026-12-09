@@ -133,8 +133,9 @@ var _ = Describe("SelfSubjectAccessReviews Server", func() {
 				mockEvaluator.EXPECT().
 					Evaluate(gomock.Any(), gomock.Any(), "/osac.public.v1.Clusters/Create").
 					Return(&auth.AuthzDecision{
-						Allowed: true,
-						Reason:  "user has permission",
+						Allowed:        true,
+						Reason:         "user has permission",
+						SubjectTenants: []string{"default-tenant"},
 					}, nil)
 
 				request := publicv1.SelfSubjectAccessReviewsCreateRequest_builder{
@@ -311,8 +312,9 @@ var _ = Describe("SelfSubjectAccessReviews Server", func() {
 				mockEvaluator.EXPECT().
 					Evaluate(gomock.Any(), gomock.Any(), "/osac.public.v1.Clusters/Create").
 					Return(&auth.AuthzDecision{
-						Allowed: true,
-						Reason:  "user has permission",
+						Allowed:        true,
+						Reason:         "user has permission",
+						SubjectTenants: []string{"default-tenant"},
 					}, nil)
 
 				request := privatev1.SelfSubjectAccessReviewsCreateRequest_builder{

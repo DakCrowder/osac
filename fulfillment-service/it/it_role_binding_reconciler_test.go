@@ -21,18 +21,15 @@ import (
 	"time"
 
 	. "github.com/onsi/ginkgo/v2/dsl/core"
-	. "github.com/onsi/ginkgo/v2/dsl/table"
 	. "github.com/onsi/gomega"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
 	"github.com/osac-project/osac/fulfillment-service/internal/auth"
 	"github.com/osac-project/osac/fulfillment-service/internal/controllers/finalizers"
 	"github.com/osac-project/osac/fulfillment-service/internal/uuid"
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
-	publicv1 "github.com/osac-project/osac/proto/gen/osac/public/v1"
 )
 
 const keycloakFixtureTimeout = 30 * time.Second
@@ -42,9 +39,7 @@ var _ = Describe("Role binding reconciler", func() {
 	var (
 		ctx            context.Context
 		client         privatev1.RoleBindingsClient
-		rolesClient    privatev1.RolesClient
 		usersClient    privatev1.UsersClient
-		testRoleName   string
 		testUserID     string
 		testKeycloakID string
 	)
@@ -52,41 +47,7 @@ var _ = Describe("Role binding reconciler", func() {
 	BeforeEach(func() {
 		ctx = context.Background()
 		client = privatev1.NewRoleBindingsClient(tool.InternalView().AdminConn())
-		rolesClient = privatev1.NewRolesClient(tool.InternalView().AdminConn())
 		usersClient = privatev1.NewUsersClient(tool.InternalView().AdminConn())
-		testRoleName = fmt.Sprintf("test-role-%s", uuid.New())
-
-		// Create a role in OSAC that will also be created in Keycloak
-		roleResponse, err := rolesClient.Create(ctx, privatev1.RolesCreateRequest_builder{
-			Object: privatev1.Role_builder{
-				Metadata: privatev1.Metadata_builder{
-					Name: testRoleName,
-				}.Build(),
-			}.Build(),
-		}.Build())
-		Expect(err).ToNot(HaveOccurred())
-
-		// Clean up the role after the test
-		DeferCleanup(func() {
-			_, _ = rolesClient.Delete(ctx, privatev1.RolesDeleteRequest_builder{
-				Id: roleResponse.GetObject().GetId(),
-			}.Build())
-		})
-
-		// Create the corresponding role in Keycloak
-		rolePayload := map[string]any{
-			"name":        testRoleName,
-			"description": fmt.Sprintf("Test role %s", testRoleName),
-		}
-		code, _, err := tool.KeycloakAdminRequest(ctx, "POST", "/roles", rolePayload)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(code).To(Equal(201)) // HTTP 201 Created
-
-		// Clean up the Keycloak role after the test
-		DeferCleanup(func() {
-			_, _, _ = tool.KeycloakAdminRequest(ctx, "DELETE", fmt.Sprintf("/roles/%s", testRoleName), nil)
-		})
-
 		testUserID, testKeycloakID = createRoleBindingTestUser(ctx, usersClient, "my-user", nil)
 	})
 
@@ -98,7 +59,7 @@ var _ = Describe("Role binding reconciler", func() {
 					Name: fmt.Sprintf("my-%s", uuid.New()),
 				}.Build(),
 				Spec: privatev1.RoleBindingSpec_builder{
-					Role: privatev1.RoleReference_builder{Name: testRoleName, Tenant: "shared"}.Build(),
+					Role: privatev1.RoleReference_builder{Name: "tenant-admin", Tenant: "shared"}.Build(),
 					Users: []*privatev1.UserReference{
 						privatev1.UserReference_builder{Id: testUserID}.Build(),
 					},
@@ -153,7 +114,7 @@ var _ = Describe("Role binding reconciler", func() {
 
 		userBName := fmt.Sprintf("my-user-b-%s", uuid.New()[24:])
 		userBID, userBKeycloakID := createRoleBindingTestUser(testCtx, usersClient, userBName, nil)
-		bindingID := createReaderRoleBinding(testCtx, testUserID, auth.SharedTenant, testRoleName)
+		bindingID := createReaderRoleBinding(testCtx, testUserID, auth.SharedTenant, "tenant-admin")
 
 		initialMappingPollCtx, cancelInitialMappingPoll := context.WithTimeout(testCtx, time.Minute)
 		defer cancelInitialMappingPoll()
@@ -169,8 +130,8 @@ var _ = Describe("Role binding reconciler", func() {
 				return
 			}
 
-			g.Expect(userAMappings).To(ContainElement(HaveKeyWithValue("name", testRoleName)))
-			g.Expect(userBMappings).ToNot(ContainElement(HaveKeyWithValue("name", testRoleName)))
+			g.Expect(userAMappings).To(ContainElement(HaveKeyWithValue("name", "tenant-admin")))
+			g.Expect(userBMappings).ToNot(ContainElement(HaveKeyWithValue("name", "tenant-admin")))
 		}, time.Minute, time.Second).Should(Succeed())
 
 		_, err := client.Update(testCtx, privatev1.RoleBindingsUpdateRequest_builder{
@@ -218,8 +179,8 @@ var _ = Describe("Role binding reconciler", func() {
 				return
 			}
 
-			g.Expect(userAMappings).ToNot(ContainElement(HaveKeyWithValue("name", testRoleName)))
-			g.Expect(userBMappings).To(ContainElement(HaveKeyWithValue("name", testRoleName)))
+			g.Expect(userAMappings).ToNot(ContainElement(HaveKeyWithValue("name", "tenant-admin")))
+			g.Expect(userBMappings).To(ContainElement(HaveKeyWithValue("name", "tenant-admin")))
 		}, time.Minute, time.Second).Should(Succeed())
 	})
 
@@ -231,7 +192,7 @@ var _ = Describe("Role binding reconciler", func() {
 					Name: fmt.Sprintf("my-%s", uuid.New()),
 				}.Build(),
 				Spec: privatev1.RoleBindingSpec_builder{
-					Role: privatev1.RoleReference_builder{Name: testRoleName, Tenant: "shared"}.Build(),
+					Role: privatev1.RoleReference_builder{Name: "tenant-admin", Tenant: "shared"}.Build(),
 					Users: []*privatev1.UserReference{
 						privatev1.UserReference_builder{Id: testUserID}.Build(),
 					},
@@ -279,115 +240,6 @@ var _ = Describe("Role binding reconciler", func() {
 		).Should(Succeed())
 	})
 
-	DescribeTable("keeps existing tokens unchanged and applies reader roles to new tokens",
-		func(roleName, tenant string) {
-			roleSyncUsername := "my-user"
-			roleSyncUserID := testUserID
-			roleBindingTenant := auth.SharedTenant
-			if roleName == "cloud-provider-reader" {
-				roleSyncUsername = "role-sync-system-" + uuid.New()[24:]
-				roleSyncUserID, _ = createRoleBindingTestUser(ctx, usersClient, roleSyncUsername, privatev1.Metadata_builder{
-					Name:   roleSyncUsername,
-					Tenant: auth.SystemTenant,
-				}.Build())
-				roleBindingTenant = auth.SystemTenant
-			}
-
-			_, err := tool.keycloakEnsureUserReady(ctx, roleSyncUsername)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(tool.ensureUserInOrg(ctx, roleSyncUsername, tenant)).To(Succeed())
-
-			assets := createReaderTestAssets(ctx)
-			ensureTenantDefaultNetworkingFixture(ctx, tenant, "")
-			oldTokenSource, err := tool.makeKeycloakTokenSource(ctx, roleSyncUsername, usersPassword)
-			Expect(err).ToNot(HaveOccurred())
-			oldToken, err := oldTokenSource.Token(ctx)
-			Expect(err).ToNot(HaveOccurred())
-			staticOldTokenSource, err := auth.NewStaticTokenSource().
-				SetLogger(tool.logger).
-				SetToken(oldToken).
-				Build()
-			Expect(err).ToNot(HaveOccurred())
-			Expect(readerTokenRoles(ctx, oldTokenSource)).ToNot(ContainElement(roleName))
-			oldConn, err := tool.makeGrpcConn(externalServiceAddr, staticOldTokenSource)
-			Expect(err).ToNot(HaveOccurred())
-			DeferCleanup(func() {
-				Expect(oldConn.Close()).To(Succeed())
-			})
-			oldClient := publicv1.NewClustersClient(oldConn)
-
-			original := createReaderTestCluster(ctx, oldConn, tenant,
-				"role-sync-original-"+uuid.New()[24:], assets)
-			getResponse, err := oldClient.Get(ctx, publicv1.ClustersGetRequest_builder{
-				Id: original.GetId(),
-			}.Build())
-			Expect(err).ToNot(HaveOccurred())
-			Expect(getResponse.GetObject().GetId()).To(Equal(original.GetId()))
-
-			createReaderRoleBinding(ctx, roleSyncUserID, roleBindingTenant, roleName)
-			Expect(readerTokenRoles(ctx, staticOldTokenSource)).ToNot(ContainElement(roleName))
-
-			getResponse, err = oldClient.Get(ctx, publicv1.ClustersGetRequest_builder{
-				Id: original.GetId(),
-			}.Build())
-			Expect(err).ToNot(HaveOccurred())
-			Expect(getResponse.GetObject().GetId()).To(Equal(original.GetId()))
-			oldTokenCluster := createReaderTestCluster(ctx, oldConn, tenant,
-				"role-sync-old-token-create-"+uuid.New()[24:], assets)
-
-			newTokenSource, err := tool.makeKeycloakTokenSource(ctx, roleSyncUsername, usersPassword)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(readerTokenRoles(ctx, newTokenSource)).To(ContainElement(roleName))
-			newConn, err := tool.makeGrpcConn(externalServiceAddr, newTokenSource)
-			Expect(err).ToNot(HaveOccurred())
-			DeferCleanup(func() {
-				Expect(newConn.Close()).To(Succeed())
-			})
-			newClient := publicv1.NewClustersClient(newConn)
-
-			for _, cluster := range []*publicv1.Cluster{original, oldTokenCluster} {
-				getResponse, err := newClient.Get(ctx, publicv1.ClustersGetRequest_builder{
-					Id: cluster.GetId(),
-				}.Build())
-				Expect(err).ToNot(HaveOccurred())
-				Expect(getResponse.GetObject().GetId()).To(Equal(cluster.GetId()))
-			}
-
-			createdName := "role-sync-new-token-create-" + uuid.New()[24:]
-			createResponse, err := newClient.Create(ctx, readerTestClusterCreateRequest(createdName, tenant, assets))
-			if err == nil {
-				Expect(createResponse).ToNot(BeNil())
-				Expect(createResponse.GetObject()).ToNot(BeNil())
-				deferClusterDeletion(createResponse.GetObject().GetId(), tool.InternalView().AdminConn())
-			}
-			Expect(grpcstatus.Code(err)).To(Equal(grpccodes.PermissionDenied))
-
-			candidate := proto.Clone(original).(*publicv1.Cluster)
-			candidate.GetSpec().GetNodeSets()["my-node-set"].SetSize(4)
-			_, err = newClient.Update(ctx, publicv1.ClustersUpdateRequest_builder{Object: candidate}.Build())
-			Expect(grpcstatus.Code(err)).To(Equal(grpccodes.PermissionDenied))
-
-			_, err = newClient.Delete(ctx, publicv1.ClustersDeleteRequest_builder{Id: original.GetId()}.Build())
-			Expect(grpcstatus.Code(err)).To(Equal(grpccodes.PermissionDenied))
-
-			adminClient := publicv1.NewClustersClient(tool.InternalView().AdminConn())
-			persisted, err := adminClient.Get(ctx, publicv1.ClustersGetRequest_builder{
-				Id: original.GetId(),
-			}.Build())
-			Expect(err).ToNot(HaveOccurred())
-			Expect(persisted.GetObject().GetSpec().GetNodeSets()["my-node-set"].GetSize()).To(Equal(int32(3)))
-			Expect(persisted.GetObject().GetMetadata().HasDeletionTimestamp()).To(BeFalse())
-
-			filter := fmt.Sprintf("this.metadata.name == %q", createdName)
-			persistedList, err := adminClient.List(ctx, publicv1.ClustersListRequest_builder{
-				Filter: &filter,
-			}.Build())
-			Expect(err).ToNot(HaveOccurred())
-			Expect(persistedList.GetItems()).To(BeEmpty())
-		},
-		Entry("tenant-reader", "tenant-reader", "users"),
-		Entry("cloud-provider-reader", "cloud-provider-reader", "sales"),
-	)
 	It("Assigns and removes the Keycloak role mapping with a role binding", func() {
 		roleMappingPath := fmt.Sprintf("/users/%s/role-mappings/realm", testKeycloakID)
 		expectRoleMapping := func(g Gomega, wantPresent bool) {
@@ -400,7 +252,7 @@ var _ = Describe("Role binding reconciler", func() {
 
 			mapped := false
 			for _, mapping := range roleMappings {
-				if mapping["name"] == testRoleName {
+				if mapping["name"] == "tenant-admin" {
 					mapped = true
 					break
 				}
@@ -414,7 +266,7 @@ var _ = Describe("Role binding reconciler", func() {
 					Name: fmt.Sprintf("my-%s", uuid.New()),
 				}.Build(),
 				Spec: privatev1.RoleBindingSpec_builder{
-					Role: privatev1.RoleReference_builder{Name: testRoleName, Tenant: "shared"}.Build(),
+					Role: privatev1.RoleReference_builder{Name: "tenant-admin", Tenant: "shared"}.Build(),
 					Users: []*privatev1.UserReference{
 						privatev1.UserReference_builder{Id: testUserID}.Build(),
 					},
@@ -671,6 +523,7 @@ func createRoleBindingTestUser(
 	userResponse, err := usersClient.Create(fixtureCtx, privatev1.UsersCreateRequest_builder{
 		Object: privatev1.User_builder{
 			Metadata: metadata,
+			Spec:     privatev1.UserSpec_builder{Username: username, Enabled: true}.Build(),
 			Status: privatev1.UserStatus_builder{
 				KeycloakUserId: keycloakUserID,
 			}.Build(),

@@ -530,8 +530,22 @@ func (c *Client) RemoveClientRolesFromUser(ctx context.Context, tenantName, user
 
 // GetUserTenantRoles gets the tenant-level roles assigned to a user.
 func (c *Client) GetUserTenantRoles(ctx context.Context, tenantName, userID string) ([]*Role, error) {
-	// TODO: implement function
-	return nil, nil
+	path := fmt.Sprintf("/admin/realms/%s/users/%s/role-mappings/realm", c.realmName, url.PathEscape(userID))
+	response, err := c.httpClient.DoRequest(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get user realm roles: %w", err)
+	}
+	defer response.Body.Close()
+
+	var kcRoles []keycloakRole
+	if err = json.NewDecoder(response.Body).Decode(&kcRoles); err != nil {
+		return nil, fmt.Errorf("failed to decode user realm roles: %w", err)
+	}
+	roles := make([]*Role, 0, len(kcRoles))
+	for i := range kcRoles {
+		roles = append(roles, fromKeycloakRole(&kcRoles[i]))
+	}
+	return roles, nil
 }
 
 // GetUserClientRoles gets the client-level roles assigned to a user.
@@ -641,25 +655,6 @@ func (c *Client) GetRealmRole(ctx context.Context, roleName string) (*Role, erro
 		return nil, fmt.Errorf("failed to decode role response: %w", err)
 	}
 	return fromKeycloakRole(&kcRole), nil
-}
-
-// AssignIdpManagerPermissions grants limited IdP management permissions to the specified user.
-//
-// For Keycloak, this assigns a tenant-idp-manager role to the user.
-// Intended for the break-glass account which can manage user roles and identity providers but cannot modify critical
-// organization settings, realm settings, or authorization policies.
-func (c *Client) AssignIdpManagerPermissions(ctx context.Context, userID string) error {
-	domainRole, err := c.GetRealmRole(ctx, "tenant-idp-manager")
-	if err != nil {
-		return fmt.Errorf("failed to get tenant-idp-manager role from Keycloak: %w", err)
-	}
-	// Keycloak role assignment API expects an array of roles
-	response, err := c.httpClient.DoRequest(ctx, http.MethodPost, fmt.Sprintf("/admin/realms/%s/users/%s/role-mappings/realm", c.realmName, url.PathEscape(userID)), []keycloakRole{*toKeycloakRole(domainRole)})
-	if err != nil {
-		return fmt.Errorf("failed to assign role to user: %w", err)
-	}
-	defer response.Body.Close()
-	return nil
 }
 
 // GetUserByUsername implements the Client interface method.

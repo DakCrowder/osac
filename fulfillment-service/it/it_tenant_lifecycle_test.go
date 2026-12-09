@@ -674,9 +674,13 @@ var _ = Describe("Tenant lifecycle", func() {
 		By("Logging in as break-glass user")
 		bgConn, _ := loginAsBreakGlass(ctx, tenantsClient, name, id)
 
+		By("Verifying the break-glass binding grants tenant identity provider access")
+		_, err := publicv1.NewIdentityProvidersClient(bgConn).List(ctx, &publicv1.IdentityProvidersListRequest{})
+		Expect(err).NotTo(HaveOccurred())
+
 		By("Verifying break-glass user cannot list orgs on private API")
 		bgPrivateClient := privatev1.NewTenantsClient(bgConn)
-		_, err := bgPrivateClient.List(ctx, privatev1.TenantsListRequest_builder{}.Build())
+		_, err = bgPrivateClient.List(ctx, privatev1.TenantsListRequest_builder{}.Build())
 		Expect(err).To(HaveOccurred())
 		status, ok := grpcstatus.FromError(err)
 		Expect(ok).To(BeTrue())

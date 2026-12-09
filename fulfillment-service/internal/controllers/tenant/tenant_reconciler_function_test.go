@@ -270,8 +270,8 @@ var _ = Describe("IDP Sync", func() {
 		Expect(err).ToNot(HaveOccurred())
 
 		reconciler = &function{
-			logger:        logger,
-			idpManager:    idpManager,
+			logger:     logger,
+			idpManager: idpManager, usersClient: testBreakGlassUsersClient{}, roleBindingsClient: testBreakGlassBindingsClient{},
 			secretsClient: testBreakGlassSecretsClient(),
 		}
 	})
@@ -310,11 +310,6 @@ var _ = Describe("IDP Sync", func() {
 			}).
 			Times(1)
 
-		mockClient.EXPECT().
-			AssignIdpManagerPermissions(gomock.Any(), "user-123").
-			Return(nil).
-			Times(1)
-
 		task := &task{
 			r:      reconciler,
 			tenant: tenant,
@@ -348,11 +343,6 @@ var _ = Describe("IDP Sync", func() {
 		mockClient.EXPECT().
 			CreateUser(gomock.Any(), "test-org", gomock.Any()).
 			Return(&idp.User{ID: "user-123"}, nil).
-			Times(1)
-
-		mockClient.EXPECT().
-			AssignIdpManagerPermissions(gomock.Any(), "user-123").
-			Return(nil).
 			Times(1)
 
 		task := &task{
@@ -423,8 +413,8 @@ var _ = Describe("IDP Sync", func() {
 	It("should persist the break-glass reference and IDP failure message when retrying", func() {
 		var updateRequest *privatev1.TenantsUpdateRequest
 		reconciler = &function{
-			logger:         logger,
-			idpManager:     idpManager,
+			logger:     logger,
+			idpManager: idpManager, usersClient: testBreakGlassUsersClient{}, roleBindingsClient: testBreakGlassBindingsClient{},
 			secretsClient:  testBreakGlassSecretsClient(),
 			maskCalculator: masks.NewCalculator().Build(),
 			tenantsClient: finalizerClient{update: func(req *privatev1.TenantsUpdateRequest) (*privatev1.TenantsUpdateResponse, error) {
@@ -563,11 +553,6 @@ var _ = Describe("IDP Sync", func() {
 			Return(&idp.User{ID: "user-domains"}, nil).
 			Times(1)
 
-		mockClient.EXPECT().
-			AssignIdpManagerPermissions(gomock.Any(), "user-domains").
-			Return(nil).
-			Times(1)
-
 		task := &task{
 			r:      reconciler,
 			tenant: tenant,
@@ -681,8 +666,8 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 			},
 		}
 		reconciler = &function{
-			logger:        logger,
-			idpManager:    idpManager,
+			logger:     logger,
+			idpManager: idpManager, usersClient: testBreakGlassUsersClient{}, roleBindingsClient: testBreakGlassBindingsClient{},
 			secretsClient: secrets,
 		}
 
@@ -712,9 +697,6 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 				user.ID = "user-123"
 				return user, nil
 			})
-		mockClient.EXPECT().
-			AssignIdpManagerPermissions(gomock.Any(), "user-123").
-			Return(nil)
 
 		task := &task{r: reconciler, tenant: tenant}
 		Expect(task.update(ctx)).To(Succeed())
@@ -724,7 +706,7 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 	It("should return an error when the Secret is missing required data", func() {
 		reconciler = &function{
 			logger:     logger,
-			idpManager: idpManager,
+			idpManager: idpManager, usersClient: testBreakGlassUsersClient{}, roleBindingsClient: testBreakGlassBindingsClient{},
 			secretsClient: &mockSecretsClient{
 				getFunc: func(context.Context, *privatev1.SecretsGetRequest) (*privatev1.SecretsGetResponse, error) {
 					return privatev1.SecretsGetResponse_builder{
@@ -765,7 +747,7 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 	It("should reject a Secret reference without an ID", func() {
 		reconciler = &function{
 			logger:     logger,
-			idpManager: idpManager,
+			idpManager: idpManager, usersClient: testBreakGlassUsersClient{}, roleBindingsClient: testBreakGlassBindingsClient{},
 			secretsClient: &mockSecretsClient{
 				getFunc: func(context.Context, *privatev1.SecretsGetRequest) (*privatev1.SecretsGetResponse, error) {
 					Fail("Secrets.Get should not be called with an empty ID")
@@ -787,7 +769,7 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 	It("should reject a Secret username that does not match the tenant", func() {
 		reconciler = &function{
 			logger:     logger,
-			idpManager: idpManager,
+			idpManager: idpManager, usersClient: testBreakGlassUsersClient{}, roleBindingsClient: testBreakGlassBindingsClient{},
 			secretsClient: &mockSecretsClient{
 				getFunc: func(context.Context, *privatev1.SecretsGetRequest) (*privatev1.SecretsGetResponse, error) {
 					return privatev1.SecretsGetResponse_builder{
@@ -832,8 +814,8 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 			},
 		}
 		reconciler = &function{
-			logger:        logger,
-			idpManager:    idpManager,
+			logger:     logger,
+			idpManager: idpManager, usersClient: testBreakGlassUsersClient{}, roleBindingsClient: testBreakGlassBindingsClient{},
 			secretsClient: secrets,
 		}
 
@@ -857,9 +839,6 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 				user.ID = "user-123"
 				return user, nil
 			})
-		mockClient.EXPECT().
-			AssignIdpManagerPermissions(gomock.Any(), "user-123").
-			Return(nil)
 
 		task := &task{r: reconciler, tenant: tenant}
 		Expect(task.update(ctx)).To(Succeed())
@@ -909,8 +888,8 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 			},
 		}
 		reconciler = &function{
-			logger:        logger,
-			idpManager:    idpManager,
+			logger:     logger,
+			idpManager: idpManager, usersClient: testBreakGlassUsersClient{}, roleBindingsClient: testBreakGlassBindingsClient{},
 			secretsClient: secrets,
 		}
 
@@ -932,9 +911,6 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 				user.ID = "user-123"
 				return user, nil
 			})
-		mockClient.EXPECT().
-			AssignIdpManagerPermissions(gomock.Any(), "user-123").
-			Return(nil)
 
 		task := &task{r: reconciler, tenant: tenant}
 		Expect(task.update(ctx)).To(Succeed())
@@ -953,8 +929,8 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 			},
 		}
 		reconciler = &function{
-			logger:        logger,
-			idpManager:    idpManager,
+			logger:     logger,
+			idpManager: idpManager, usersClient: testBreakGlassUsersClient{}, roleBindingsClient: testBreakGlassBindingsClient{},
 			secretsClient: secrets,
 		}
 
@@ -1006,8 +982,8 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 			},
 		}
 		reconciler = &function{
-			logger:         logger,
-			idpManager:     idpManager,
+			logger:     logger,
+			idpManager: idpManager, usersClient: testBreakGlassUsersClient{}, roleBindingsClient: testBreakGlassBindingsClient{},
 			secretsClient:  secrets,
 			maskCalculator: masks.NewCalculator().Build(),
 			tenantsClient: finalizerClient{update: func(req *privatev1.TenantsUpdateRequest) (*privatev1.TenantsUpdateResponse, error) {
@@ -1037,7 +1013,6 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 					user.ID = "user-123"
 					return user, nil
 				}),
-			mockClient.EXPECT().AssignIdpManagerPermissions(gomock.Any(), "user-123").Return(nil),
 		)
 
 		err := reconciler.Run(ctx, tenant)
@@ -1067,7 +1042,7 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 				return privatev1.SecretsCreateResponse_builder{Object: secret}.Build(), nil
 			},
 		}
-		reconciler = &function{logger: logger, idpManager: idpManager, secretsClient: secrets}
+		reconciler = &function{logger: logger, idpManager: idpManager, usersClient: testBreakGlassUsersClient{}, roleBindingsClient: testBreakGlassBindingsClient{}, secretsClient: secrets}
 		tenant := privatev1.Tenant_builder{
 			Metadata: privatev1.Metadata_builder{Name: "test-org", Tenant: "tenant-1"}.Build(),
 			Spec: privatev1.TenantSpec_builder{
@@ -1080,7 +1055,6 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 				Expect(user.Credentials[0].Value).To(Equal(recreatedPassword))
 				return &idp.User{ID: "user-123"}, nil
 			})
-		mockClient.EXPECT().AssignIdpManagerPermissions(gomock.Any(), "user-123").Return(nil)
 		Expect((&task{r: reconciler, tenant: tenant}).update(ctx)).To(Succeed())
 		Expect(tenant.GetSpec().GetBreakGlassCredentialsSecret().GetId()).To(Equal("replacement-secret"))
 	})
@@ -1088,7 +1062,7 @@ var _ = Describe("Break-glass credentials secret resolution", func() {
 	It("should retain a missing Secret reference for a synced tenant", func() {
 		reconciler = &function{
 			logger:     logger,
-			idpManager: idpManager,
+			idpManager: idpManager, usersClient: testBreakGlassUsersClient{}, roleBindingsClient: testBreakGlassBindingsClient{},
 			secretsClient: &mockSecretsClient{
 				getFunc: func(context.Context, *privatev1.SecretsGetRequest) (*privatev1.SecretsGetResponse, error) {
 					return nil, grpcstatus.Error(grpccodes.NotFound, "secret not found")
@@ -3083,3 +3057,27 @@ var _ = Describe("Vault namespace cleanup during deletion", func() {
 		Expect(tenant.GetMetadata().GetFinalizers()).ToNot(ContainElement(finalizers.TenantLifecycle))
 	})
 })
+
+type testBreakGlassUsersClient struct{ privatev1.UsersClient }
+
+func (testBreakGlassUsersClient) Create(_ context.Context, request *privatev1.UsersCreateRequest, _ ...grpc.CallOption) (*privatev1.UsersCreateResponse, error) {
+	user := request.GetObject()
+	Expect(user.GetStatus().GetKeycloakUserId()).NotTo(BeEmpty())
+	Expect(user.GetSpec().GetEnabled()).To(BeTrue())
+	user.SetId("break-glass-user")
+	return privatev1.UsersCreateResponse_builder{Object: user}.Build(), nil
+}
+
+type testBreakGlassBindingsClient struct{ privatev1.RoleBindingsClient }
+
+func (testBreakGlassBindingsClient) Create(_ context.Context, request *privatev1.RoleBindingsCreateRequest, _ ...grpc.CallOption) (*privatev1.RoleBindingsCreateResponse, error) {
+	binding := request.GetObject()
+	Expect(binding.GetSpec().GetRole().GetName()).To(Equal("tenant-idp-manager"))
+	Expect(binding.GetSpec().GetUsers()).To(HaveLen(1))
+	Expect(binding.GetSpec().GetUsers()[0].GetId()).To(Equal("break-glass-user"))
+	return privatev1.RoleBindingsCreateResponse_builder{Object: binding}.Build(), nil
+}
+
+func (testBreakGlassBindingsClient) List(context.Context, *privatev1.RoleBindingsListRequest, ...grpc.CallOption) (*privatev1.RoleBindingsListResponse, error) {
+	return &privatev1.RoleBindingsListResponse{}, nil
+}

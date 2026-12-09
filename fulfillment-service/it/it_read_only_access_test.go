@@ -65,6 +65,9 @@ var _ = Describe("Reader API access", func() {
 
 		readerConn, _ := createReaderRoleBindingAndConnection(ctx, userUsername, "tenant-reader")
 		readerClient := publicv1.NewClustersClient(readerConn)
+		_, err := publicv1.NewClustersClient(oldConn).Create(ctx,
+			readerTestClusterCreateRequest("reader-existing-token-"+uuid.New()[24:], usersGroup, assets))
+		Expect(grpcstatus.Code(err)).To(Equal(grpccodes.PermissionDenied))
 
 		getResponse, err := readerClient.Get(ctx, publicv1.ClustersGetRequest_builder{
 			Id: readerCluster.GetId(),
@@ -170,17 +173,6 @@ func readerTestClusterObject(name, tenant string, assets readerTestAssets) *publ
 	}.Build()
 }
 
-func createReaderTestAssets(ctx context.Context) readerTestAssets {
-	GinkgoHelper()
-	// Cluster creates resolve omitted attachments to the tenant's default
-	// Subnet and SecurityGroup; usable tenant-default networking must exist.
-	ensureTenantDefaultNetworkingFixture(ctx, usersGroup, "")
-	return readerTestAssets{
-		instanceTypeID: createCatalogItemBareMetalInstanceTypeFixture(ctx, ""),
-		templateID:     createCatalogItemClusterTemplateFixture(ctx, nil, nil),
-	}
-}
-
 func readerTestClusterCreateRequest(name, tenant string, assets readerTestAssets) *publicv1.ClustersCreateRequest {
 	return publicv1.ClustersCreateRequest_builder{
 		Object: readerTestClusterObject(name, tenant, assets),
@@ -240,9 +232,14 @@ func createReaderRoleBindingAndConnection(
 	Expect(usersResponse.GetItems()).To(HaveLen(1))
 
 	user := usersResponse.GetItems()[0]
+	Eventually(func(g Gomega) {
+		response, err := usersClient.Get(ctx, privatev1.UsersGetRequest_builder{Id: user.GetId()}.Build())
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(response.GetObject().GetStatus().GetKeycloakUserId()).NotTo(BeEmpty())
+	}, time.Minute, time.Second).Should(Succeed())
 	createReaderRoleBinding(ctx, user.GetId(), user.GetMetadata().GetTenant(), roleName)
 	conn, tokenSource := newReaderTestConnection(ctx, username)
-	Expect(readerTokenRoles(ctx, tokenSource)).To(ContainElement(roleName))
+	Expect(readerTokenRoles(ctx, tokenSource)).NotTo(ContainElement(roleName))
 	return conn, tokenSource
 }
 

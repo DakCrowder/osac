@@ -115,7 +115,7 @@ var _ = Describe("OAuth token exchange", func() {
 		Expect(sameCaller(incoming, outgoing)).To(MatchError("OAuth token exchange changed the caller identity"))
 	})
 
-	It("ignores realm role order but rejects added or removed roles", func() {
+	It("allows realm role changes during human token exchange", func() {
 		expiration := float64(time.Now().Add(time.Minute).Unix())
 		tokenWithRoles := func(roles ...any) *jwt.Token {
 			return jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
@@ -128,10 +128,8 @@ var _ = Describe("OAuth token exchange", func() {
 		subject := tokenWithRoles("offline_access", "uma_authorization")
 		Expect(sameCaller(subject, tokenWithRoles("offline_access", "uma_authorization"))).To(Succeed())
 		Expect(sameCaller(subject, tokenWithRoles("uma_authorization", "offline_access"))).To(Succeed())
-		Expect(sameCaller(subject, tokenWithRoles("offline_access"))).
-			To(MatchError("OAuth token exchange changed the caller permissions"))
-		Expect(sameCaller(subject, tokenWithRoles("uma_authorization", "offline_access", "tenant-admin"))).
-			To(MatchError("OAuth token exchange changed the caller permissions"))
+		Expect(sameCaller(subject, tokenWithRoles("offline_access"))).To(Succeed())
+		Expect(sameCaller(subject, tokenWithRoles("uma_authorization", "offline_access", "tenant-admin"))).To(Succeed())
 	})
 	It("does not include an authorization-server error body in failures", func() {
 		client := &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {

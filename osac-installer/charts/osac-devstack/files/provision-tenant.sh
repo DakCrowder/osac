@@ -49,6 +49,7 @@ log()  { echo "[+] $*"; }
 warn() { echo "[!] $*" >&2; }
 
 source /scripts/fulfillment-auth.sh
+source /scripts/bind-dev-tenant-admin.sh
 
 cleanup() {
   if [[ -n "${POD_NAME}" ]]; then
@@ -240,7 +241,13 @@ for u in "${users[@]}"; do
   case "${code}" in
     201) log "    member added: ${u}" ;;
     409) log "    member already present: ${u}" ;;
-    *)   warn "    adding member '${u}' returned HTTP ${code}" ;;
+    *)   warn "    adding member '${u}' returned HTTP ${code}"; continue ;;
+  esac
+  case "${u}" in
+    tenant1_admin|tenant2_admin)
+      FULFILLMENT_ROLE_HOST="${INTERNAL_SVC}.${NS}.svc.cluster.local" \
+        FULFILLMENT_ROLE_CA="${CA_FILE}" bind_dev_tenant_admin "${u}" "${uid}" "$(get_fulfillment_access_token)"
+      ;;
   esac
 done
 

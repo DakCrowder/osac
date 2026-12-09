@@ -160,6 +160,12 @@ func Cmd() *cobra.Command {
 			"With multiple trusted issuers, the grant requires an explicit selection.",
 	)
 	flags.StringVar(
+		&runner.args.humanRoleIssuer,
+		"human-role-binding-issuer",
+		"",
+		"Trusted issuer for human RoleBindings. Defaults to the sole trusted OIDC issuer.",
+	)
+	flags.StringVar(
 		&runner.args.tenancyLogic,
 		"tenancy-logic",
 		"default",
@@ -239,6 +245,7 @@ type runnerContext struct {
 		externalAuthAddress      string
 		trustedTokenIssuers      []string
 		aapSecretReaderIssuer    string
+		humanRoleIssuer          string
 		tenancyLogic             string
 		tokenSignerCrt           string
 		tokenSignerKey           string
@@ -544,10 +551,16 @@ func (c *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:
 		return fmt.Errorf("failed to create permission catalog: %w", err)
 	}
 
+	humanRoleIssuer, err := auth.ResolveHumanRoleIssuer(c.args.trustedTokenIssuers, c.args.humanRoleIssuer)
+	if err != nil {
+		return fmt.Errorf("configure human RoleBinding issuer: %w", err)
+	}
+
 	// Create the authorization evaluator:
 	evaluator, err := auth.NewEvaluator().
 		AddEmergencyServiceAccounts(c.args.emergencyServiceAccounts).
 		SetManagedServiceAccountResolver(serviceaccounts.ResolveAuthorization).
+		SetHumanRoleBindings(humanRoleIssuer, database.LoadHumanRoleBindings).
 		SetRolePermissions(database.LoadRolePermissions, permissionCatalog).
 		SetAAPSecretReaderIssuer(aapSecretReaderIssuer).
 		Build()
