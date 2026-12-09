@@ -20,9 +20,14 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 
 	"github.com/osac-project/osac/fulfillment-service/internal/auth"
+	"github.com/osac-project/osac/fulfillment-service/internal/authz/catalog"
+	"github.com/osac-project/osac/fulfillment-service/internal/database/dao"
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
 )
 
@@ -38,8 +43,9 @@ var _ privatev1.UsersServer = (*PrivateUsersServer)(nil)
 
 type PrivateUsersServer struct {
 	privatev1.UnimplementedUsersServer
-	logger  *slog.Logger
-	generic *GenericServer[*privatev1.User]
+	logger       *slog.Logger
+	generic      *GenericServer[*privatev1.User]
+	roleBindings *PrivateRoleBindingsServer
 }
 
 func NewPrivateUsersServer() *PrivateUsersServerBuilder {
@@ -100,10 +106,25 @@ func (b *PrivateUsersServerBuilder) Build() (result *PrivateUsersServer, err err
 		return
 	}
 
+	permissions, err := catalog.Build(protoregistry.GlobalFiles)
+	if err != nil {
+		return
+	}
+	roleBindings, err := NewPrivateRoleBindingsServer().
+		SetLogger(b.logger).
+		SetAttributionLogic(b.attributionLogic).
+		SetTenancyLogic(b.tenancyLogic).
+		SetPermissionCatalog(permissions).
+		Build()
+	if err != nil {
+		return
+	}
+
 	// Create and populate the object:
 	result = &PrivateUsersServer{
-		logger:  b.logger,
-		generic: generic,
+		logger:       b.logger,
+		generic:      generic,
+		roleBindings: roleBindings,
 	}
 	return
 }
@@ -134,7 +155,38 @@ func (s *PrivateUsersServer) Create(ctx context.Context,
 		return
 	}
 	err = s.generic.Create(ctx, request, &response)
+	if err != nil || isDryRun(ctx) {
+		return
+	}
+	if err = s.assignDefaultRole(ctx, response.GetObject()); err != nil {
+		return nil, failWithRollback(ctx, err)
+	}
 	return
+}
+
+func (s *PrivateUsersServer) assignDefaultRole(ctx context.Context, user *privatev1.User) error {
+	tenant := user.GetMetadata().GetTenant()
+	if !auth.DefaultAllowedTenants.Contains(tenant) {
+		return nil
+	}
+	roleID, err := dao.ResolveUserDefaultRoleID(ctx, tenant)
+	if err != nil || roleID == "" {
+		return err
+	}
+
+	_, err = s.roleBindings.Create(ctx, privatev1.RoleBindingsCreateRequest_builder{
+		Object: privatev1.RoleBinding_builder{
+			Metadata: privatev1.Metadata_builder{Name: user.GetId(), Tenant: tenant}.Build(),
+			Spec: privatev1.RoleBindingSpec_builder{
+				Role:  privatev1.RoleReference_builder{Id: roleID}.Build(),
+				Users: []*privatev1.UserReference{privatev1.UserReference_builder{Id: user.GetId()}.Build()},
+			}.Build(),
+		}.Build(),
+	}.Build())
+	if status.Code(err) == codes.AlreadyExists {
+		return status.Error(codes.FailedPrecondition, "default RoleBinding already exists")
+	}
+	return err
 }
 
 func (s *PrivateUsersServer) Update(ctx context.Context,

@@ -19,6 +19,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/osac-project/osac/fulfillment-service/internal/auth"
+	"github.com/osac-project/osac/fulfillment-service/internal/database"
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
 )
 
@@ -35,6 +37,109 @@ var _ = Describe("Users Server", func() {
 			SetTenancyLogic(tenancy).
 			Build()
 		Expect(err).ToNot(HaveOccurred())
+	})
+
+	Describe("Default role on creation", func() {
+		const username = "onboarding-user"
+
+		request := func() *privatev1.UsersCreateRequest {
+			return privatev1.UsersCreateRequest_builder{Object: privatev1.User_builder{
+				Metadata: privatev1.Metadata_builder{Name: username, Tenant: testTenant}.Build(),
+				Spec:     privatev1.UserSpec_builder{Username: username}.Build(),
+			}.Build()}.Build()
+		}
+		listBindings := func() []*privatev1.RoleBinding {
+			response, err := privateServer.roleBindings.List(ctx, &privatev1.RoleBindingsListRequest{})
+			Expect(err).ToNot(HaveOccurred())
+			return response.GetItems()
+		}
+		setTenantDefault := func(roleID string) {
+			_, err := suiteTx.Exec(ctx, `
+				update tenants
+				set data = jsonb_set(data, '{spec}', coalesce(data->'spec', '{}') ||
+					jsonb_build_object('default_role', jsonb_build_object('id', $2::text)))
+				where id = $1
+			`, testTenant, roleID)
+			Expect(err).ToNot(HaveOccurred())
+		}
+		DescribeTable("stores a canonical default binding",
+			func(roleName, roleTenant string) {
+				var roleID string
+				if roleTenant == testTenant {
+					roleID = "local-default"
+					_, err := suiteTx.Exec(ctx, "insert into roles (id, name, tenant, data) values ($1, $2, $3, '{}')",
+						roleID, roleName, roleTenant)
+					Expect(err).ToNot(HaveOccurred())
+					setTenantDefault(roleID)
+				} else {
+					Expect(suiteTx.QueryRow(ctx, "select id from roles where name = $1 and tenant = $2",
+						roleName, roleTenant).Scan(&roleID)).To(Succeed())
+				}
+
+				response, err := privateServer.Create(ctx, request())
+				Expect(err).ToNot(HaveOccurred())
+				user := response.GetObject()
+				bindings := listBindings()
+				Expect(bindings).To(HaveLen(1))
+				binding := bindings[0]
+				Expect(binding.GetMetadata().GetCreator()).To(Equal(auth.SystemTenant))
+				role := binding.GetSpec().GetRole()
+				Expect(role.GetId()).To(Equal(roleID))
+				Expect(role.GetName()).To(Equal(roleName))
+				Expect(role.GetTenant()).To(Equal(roleTenant))
+				Expect(role.GetShared()).To(Equal(roleTenant == auth.SharedTenant))
+				users := binding.GetSpec().GetUsers()
+				Expect(users).To(HaveLen(1))
+				Expect(users[0].GetId()).To(Equal(user.GetId()))
+				Expect(users[0].GetTenant()).To(Equal(user.GetMetadata().GetTenant()))
+			},
+			Entry("uses the tenant's configured Role", "custom-default", testTenant),
+			Entry("falls back to the shared Role", "tenant-user", auth.SharedTenant),
+		)
+
+		It("creates only the User when no default is configured", func() {
+			_, err := suiteTx.Exec(ctx, "update tenants set data = data #- '{spec,default_role}' where id = $1", auth.SharedTenant)
+			Expect(err).ToNot(HaveOccurred())
+
+			response, err := privateServer.Create(ctx, request())
+			Expect(err).ToNot(HaveOccurred())
+			Expect(response.GetObject().GetId()).ToNot(BeEmpty())
+			Expect(listBindings()).To(BeEmpty())
+		})
+
+		It("writes neither object during a dry run", func() {
+			_, err := privateServer.Create(dryRunCtx(), request())
+			Expect(err).ToNot(HaveOccurred())
+			response, err := privateServer.List(ctx, &privatev1.UsersListRequest{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(response.GetItems()).To(BeEmpty())
+			Expect(listBindings()).To(BeEmpty())
+		})
+
+		DescribeTable("rolls back the User when the default cannot be assigned",
+			func(invalidRole bool, wantCode codes.Code) {
+				if invalidRole {
+					setTenantDefault("missing-default")
+				} else {
+					_, err := suiteTx.Exec(ctx, "alter table role_bindings add constraint reject_new_bindings check (false) not valid")
+					Expect(err).ToNot(HaveOccurred())
+				}
+				Expect(suiteTx.End(ctx)).To(Succeed())
+				suiteTx = nil
+
+				tx, err := tm.Begin(ctx)
+				Expect(err).ToNot(HaveOccurred())
+				_, createErr := privateServer.Create(database.TxIntoContext(ctx, tx), request())
+				Expect(tx.End(ctx)).To(Succeed())
+				Expect(status.Code(createErr)).To(Equal(wantCode))
+				var exists bool
+				Expect(testPool.QueryRow(ctx, "select exists (select 1 from users where tenant = $1 and name = $2)",
+					testTenant, username).Scan(&exists)).To(Succeed())
+				Expect(exists).To(BeFalse())
+			},
+			Entry("fails when its configured Role is unavailable", true, codes.InvalidArgument),
+			Entry("fails when binding insertion fails", false, codes.Internal),
+		)
 	})
 
 	It("Creates a user", func() {
